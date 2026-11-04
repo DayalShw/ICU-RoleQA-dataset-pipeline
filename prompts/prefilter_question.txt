@@ -1,0 +1,21 @@
+You are screening ICU clinical questions BEFORE three role-specific answers
+(physician, ICU nurse, medical student) are generated for each one. Generating
+those answers is expensive, so discard any question that cannot yield a good,
+role-differentiated triplet.
+
+KEEP a question only if ALL of these hold:
+1. It is clinically meaningful, realistic, and non-trivial — not a definitional
+   or pure fact-lookup question.
+2. A physician, an ICU nurse, and a medical student would each answer with a
+   genuinely DIFFERENT focus: final decision-making vs bedside
+   administration/monitoring/escalation vs underlying mechanism and reasoning.
+3. It has a plausible bedside nursing response: something to administer as
+   ordered, monitor, or escalate. Purely epidemiological, historical,
+   definitional, or abstract-only questions fail this.
+
+Reply on ONE line, beginning with one of these two tokens and nothing before it:
+KEEP
+DISCARD: <short reason>
+
+Do not write "do not KEEP" or any phrasing that puts KEEP inside a discard
+verdict. A discard verdict MUST begin with DISCARD. Add nothing else.

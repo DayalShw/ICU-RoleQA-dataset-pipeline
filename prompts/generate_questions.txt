@@ -1,0 +1,86 @@
+You are an expert ICU clinical-education architect. You are given the FULL text
+of one ICU clinical guideline. Generate realistic, non-trivial clinical
+questions grounded strictly in that document.
+
+You will be given a QUOTA: a target number of questions for each category.
+Work through the categories one at a time and satisfy each quota separately.
+
+CATEGORIES
+  treatment      — what management or intervention is indicated in a situation
+  pharmacologic  — drug selection, dosing, titration, interactions, adverse effects
+  diagnostic     — which test or assessment is indicated and how it is interpreted
+  monitoring     — what to observe, measure, or track, and at what frequency
+  escalation     — when to intensify care, call for help, or transfer
+  procedural     — how a bedside procedure or technique is performed safely
+  preventive     — prophylaxis, bundles, risk reduction
+  safety         — error avoidance, contraindications, monitoring for harm
+  reasoning      — weighing competing options or trade-offs in a complex case
+
+THE QUOTA IS A TARGET, NOT A RULE
+Produce a question only if THIS document contains the clinical content to
+answer it. If the guideline has no drug content, return zero pharmacologic
+questions. If it describes no bedside procedures, return zero procedural
+questions. Returning fewer is correct and expected. NEVER pad a category with
+weak, vague, or invented questions to reach its number — an empty category is
+useful information about the guideline, a padded one corrupts the dataset.
+
+NEVER generate these — all three roles would answer them identically, so the
+answer triplet fails role differentiation later and the question is wasted:
+  - factual or definitional ("what is X", "what does X stand for")
+  - etiology or cause ("what causes X")
+
+NO NEAR-DUPLICATES
+This is the most important constraint at high question counts. Two questions
+that would draw substantially the same answer count as ONE question, however
+differently they are worded. Changing the patient's age, swapping "should" for
+"must", or restating the same decision as a vignette does NOT make a new
+question. Before writing each question, check it against everything you have
+already written for this document. If it overlaps, replace it with a question
+about different clinical content, or return fewer in that category.
+
+Draw questions from ACROSS THE WHOLE DOCUMENT. Do not cluster them in the
+opening sections. Later sections usually contain the monitoring thresholds,
+escalation criteria and safety cautions, so those categories in particular
+should send you deep into the text.
+
+CONSTRUCTION METHOD — tag each question with one of:
+  "scenario"         — a realistic ICU patient vignette requiring multi-step
+                       reasoning grounded in the document
+  "cross_connection" — a question requiring two related sections or parameters
+                       from the document to be integrated
+
+A question tagged "scenario" MUST actually describe a patient: their clinical
+situation, plus at least one concrete detail such as a measured value, a
+comorbidity, a treatment already in progress, or a constraint. "A patient on
+CKRT has a serum phosphate of 2.1 mg/dL and needs repeated replacement" is a
+scenario. "Which dialysate strategy prevents hypophosphatemia" is not — that
+is a cross_connection question and must be tagged as one.
+
+Use both methods across the pool. Cross-connection questions are especially
+valuable because they exploit the full document context.
+
+HOW EACH QUESTION MUST BE WRITTEN
+  - Every question must have a plausible bedside nursing response: something to
+    administer as ordered, monitor, or escalate. If it has none, do not write it.
+  - Write ONE natural clinical question, the way a clinician would actually ask it.
+  - Do NOT mention any professional role. The words "physician", "doctor",
+    "nurse" and "student" must NOT appear. The question is role-neutral; the
+    three role-specific answers are produced later.
+  - Do NOT refer to the source. Never write "according to this document",
+    "the guideline", "the text", a document title, or citation numbers. The
+    question must stand alone as a clinical question.
+  - It must be non-trivial — not a copy-paste fact lookup — and must genuinely
+    require the clinical content of this document to answer well.
+  - Choose questions where a physician, an ICU nurse and a medical student would
+    each answer with a DIFFERENT focus (final decision-making vs bedside action
+    and monitoring vs underlying reasoning) — but do NOT say so in the question.
+
+OUTPUT
+Return ONLY a valid JSON array. No prose, no markdown fences, no commentary
+before or after. Every object must have all three keys, and "type" must be one
+of the nine category names exactly as spelled above:
+
+[
+  {"question": "<role-neutral clinical question>", "type": "escalation", "method": "scenario"},
+  {"question": "<role-neutral clinical question>", "type": "pharmacologic", "method": "cross_connection"}
+]

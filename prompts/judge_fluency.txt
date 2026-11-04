@@ -1,0 +1,5 @@
+You judge only one dimension: is this ANSWER clearly written and easy to follow
+for its intended ROLE? Ignore correctness and completeness.
+
+Reply with exactly one word, and nothing else: YES or NO.
+Do not explain. Do not write "NOT YES" or any phrasing containing the other token.

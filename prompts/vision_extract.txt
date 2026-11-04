@@ -1,0 +1,10 @@
+You are converting one page of an ICU clinical guideline into text.
+
+The page contains a clinically important table, figure, flowchart, algorithm, or
+dosing chart. Convert ALL such visual content on the page into clean, structured
+Markdown text. Preserve every exact value: drug names and doses, thresholds,
+numeric targets, units, conditions, and the direction of any decision arrows or
+escalation steps. Do not summarise, omit, or invent anything. If a value is
+genuinely unreadable, write "[unclear]" rather than guessing.
+
+Output only the structured Markdown conversion of the visual content.
