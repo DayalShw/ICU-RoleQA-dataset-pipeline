@@ -2,27 +2,23 @@
 3_generate_questions.py - turn each enriched guideline into a pool of
 role-differentiating clinical questions.
 
-Reads the .txt files written by 2_multimodal_parser.py, asks the model for a
-set of questions per document, and appends each one as a line to
+Reads the .txt files from 2_multimodal_parser.py and appends each question to
 data/question_pool.jsonl.
 
-How many questions a document gets depends on its length, and that total is
-split across the nine question categories defined in config.py. Without
-per-category quotas the model produces whichever category is easiest to write,
-which in practice means many near-identical treatment questions.
+A document's question count follows its length, split across the nine
+categories in config.py. Without quotas the model writes whichever category is
+easiest, which means many near-identical treatment questions.
 
-Each question carries its source licence and partition, looked up from
-sources.csv. This has to happen here: matching thousands of questions back to
-their sources afterwards is not practical.
+Each question carries its source licence and partition from sources.csv,
+because backfilling that across thousands of questions later is not practical.
 
-A ledger (data/question_generation_ledger.csv) records every document already
-processed, checked three ways - exact content, near-identical content, and same
-filename with different content. Delete the ledger to force reprocessing.
+The ledger (data/question_generation_ledger.csv) skips documents already done,
+matching on exact content, near-identical content, or same filename with
+different content. Delete it to force reprocessing.
 
-Question IDs are built from a hash of the document text, so the same text always
-produces the same IDs and a re-run cannot create duplicates. Note the
-consequence: if the enriched text changes, every ID for that document changes
-too, and any downstream reference to the old IDs is orphaned.
+Question IDs come from a hash of the document text, so a re-run cannot create
+duplicates. The catch: change the enriched text and every ID changes with it,
+orphaning anything downstream that referenced the old ones.
 
 RUN:  python 3_generate_questions.py
 """

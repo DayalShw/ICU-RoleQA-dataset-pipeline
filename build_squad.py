@@ -58,8 +58,9 @@ stage_verdicts     the filter verdicts per role. The comprehensiveness line is
                    conciseness note is reduced to PASS / PASS_OVER_LIMIT.
 prompt_checksums   the three answer prompt hashes; judge hashes are in the README
 generation_provenance
-                   API response id, system fingerprint and finish reason per
-                   answer; the fixed settings are in the README
+                   API response id, system fingerprint, finish reason and
+                   user-prompt hash per answer; the fixed settings are in
+                   the README
 
 Each document's "title" is the published title of the guideline, taken from
 sources.csv, and "doc_id" is the filename stem used as its identifier and as
@@ -234,7 +235,7 @@ def build_qas_flat(rec):
             "id": f"{rec['id']}_{role.upper()}",
             "question": rec["question"],
             "role": role,
-            "answers": [{"text": answer, "answer_start": -1,
+            "answers": [{"text": answer,
                          "is_abstractive": True}],
             "is_impossible": False,
             "metadata": {

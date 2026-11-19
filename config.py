@@ -6,8 +6,7 @@ each generated record, so any triple can be traced back to the settings that
 produced it.
 
 All models are open-weight and permissively licensed. Commit IDs, licences and
-how each was verified are in VERIFICATION.md. The reasoning behind threshold
-choices is in DECISIONS.md.
+how each was verified are in VERIFICATION.md.
 """
 
 import os
@@ -21,18 +20,13 @@ RAW_DIR        = os.path.join(DATA_DIR, "guidelines_raw")   # source PDFs
 ENRICHED_DIR   = os.path.join(DATA_DIR, "enriched")         # PDF -> clean text
 LOG_DIR        = os.path.join(DATA_DIR, "logs")
 CACHE_DIR      = os.path.join(DATA_DIR, "cache")            # raw API responses
-ROLE_PAIRS_DIR = os.path.join(DATA_DIR, "role_pairs")       # Phase 2 training data
-
-CLEAN_DIR      = os.path.join(DATA_DIR, "clean_guidelines")
-DUP_DIR        = os.path.join(DATA_DIR, "duplicates")
-POOL_DIR       = os.path.join(DATA_DIR, "question_pools")
+ROLE_PAIRS_DIR = os.path.join(DATA_DIR, "role_pairs")       # per-role answer files
 
 POOL_PATH        = os.path.join(DATA_DIR, "question_pool.jsonl")
 MASTER_PATH      = os.path.join(DATA_DIR, "dataset_master.jsonl")
 REVIEW_PATH      = os.path.join(DATA_DIR, "review_queue.jsonl")
 SQUAD_PATH       = os.path.join(DATA_DIR, "clinical_role_qa_squad.json")
 SOURCES_CSV      = os.path.join(ROOT_DIR, "sources.csv")
-LEDGER_PATH      = os.path.join(DATA_DIR, "guideline_ledger.csv")
 ENRICH_LEDGER_PATH = os.path.join(DATA_DIR, "enrichment_ledger.csv")
 QGEN_LEDGER_PATH   = os.path.join(DATA_DIR, "question_generation_ledger.csv")
 
@@ -81,7 +75,6 @@ CLASSIFY_MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct"
 
 # Sentence embeddings for the answer-similarity check. Runs locally.
 EMBED_MODEL_EN = "all-MiniLM-L6-v2"
-EMBED_MODEL_DE = "paraphrase-multilingual-MiniLM-L12-v2"
 
 # --- API call settings ---------------------------------------------------
 TEMPERATURE = 0.0
@@ -93,8 +86,7 @@ MAX_TOKENS_ANSWER = 8000
 # but the faithfulness judge returns JSON listing every claim in an answer,
 # which for a long answer ran past 1500 and was cut off mid-object. 39 of
 # 4,183 judge calls were truncated that way, producing unparseable JSON that
-# the pipeline had to treat as a judge error. Costs nothing: tokens are billed
-# as used, not as allowed.
+# the pipeline had to treat as a judge error.
 MAX_TOKENS_JUDGE  = 4000
 
 # DeepSeek V4 reasons before writing, and those tokens count towards the
@@ -115,10 +107,6 @@ MAX_TOKENS_CLASSIFY = 300     # returns one line of JSON; observed max 137
 # antibiotic and neonatal documents. Denser sources - trauma protocols,
 # ventilator settings, drug dosing charts - can produce much larger tables,
 # and roughly 40 more guidelines are still to be processed.
-#
-# A high limit costs nothing: tokens are billed as used, not as allowed. A low
-# limit costs a silently half-read table, which the verifier then rejects as
-# incomplete - a data loss that looks like a quality failure.
 MAX_TOKENS_VISION   = 6000
 
 # Cap the number of pages processed per PDF. 0 means process the whole file.
@@ -127,33 +115,31 @@ MAX_TOKENS_VISION   = 6000
 # later full run of the same document.
 MAX_PAGES = 0
 
-# 1000, not higher. Raising this made verification WORSE, not better:
-# korean_crrt_2025 kept 5 of 6 visual pages at 1000, 4 at 2000, and 2 at 4000.
-# The verifier reasons through dense tables out loud, and more room lets it
-# talk itself into rejections it cannot justify - several verdicts quote an
-# identical value as both the error and the correction. A tighter budget
-# produces shorter, more decisive verdicts.
-#
-# The cost is occasional truncation, which is logged as
-# enrich_verify_truncated and marked as infrastructure rather than a quality
-# failure. That is the better trade: a truncated verdict loses one page, while
-# a rambling verdict loses pages that were correctly extracted.
+# 1000, not higher. Raising it made verification worse: korean_crrt_2025 kept
+# 5 of 6 visual pages at 1000, 4 at 2000, 2 at 4000. More room lets the verifier
+# talk itself into rejections it cannot justify. Truncation is logged as
+# enrich_verify_truncated and treated as infrastructure, not a quality failure.
 MAX_TOKENS_VERIFY   = 1000
+
 VISION_DPI = 150
 
+# Attempts to produce one role answer. A failed filter stage adds a revision
+# note and the answer is generated again. Temperature is 0 and the cache keys
+# on the exact request, so a repeat with an unchanged note returns the same
+# answer rather than a new attempt.
 MAX_RETRIES = 3
 
 # --- Questions per document ----------------------------------------------
 # Buckets on enriched word count, not page count — page count is meaningless
 # once noise pages have been dropped.
-#
+QUESTIONS_PER_DOC = 60          # used only when bucketing is off
+USE_LENGTH_PROPORTIONAL = True
+
 # 80 was chosen for a ~26,000-word guideline after testing 25, 60 and 80 and
 # reading every question. Coverage kept improving at 80, but manual review
 # found the weak-question rate rising from ~5% to ~15-20%: administrative
 # questions with no bedside nursing response, and questions that had lost
 # their patient scenario. 80 still yields more usable questions than 60.
-QUESTIONS_PER_DOC = 60          # used only when bucketing is off
-USE_LENGTH_PROPORTIONAL = True
 QUESTION_COUNT_BUCKETS = [
     # (max_words_inclusive, n_questions)
     (4000,   35),
@@ -187,7 +173,7 @@ QUESTION_TYPES_SECONDARY = ["procedural", "preventive", "safety"]
 QUESTION_TYPES_SPARING   = ["reasoning"]
 QUESTION_TYPES = (QUESTION_TYPES_CORE + QUESTION_TYPES_SECONDARY
                   + QUESTION_TYPES_SPARING)
-QUESTION_TYPES_EXCLUDED = ["factual", "etiology"]
+QUESTION_TYPES_EXCLUDED = ["factual", "etiology"] # enforced in prompts/generate_questions.txt
 
 # Relative share of each category when a document's question count is split up.
 # Without explicit quotas the model produces whichever category is easiest to
@@ -259,13 +245,10 @@ USE_PER_ITEM_COMPREHENSIVENESS = True
 # --- Answer generation ---------------------------------------------------
 ROLES = ("physician", "nurse", "student")
 
-# True  : role prompt in the system message, document in the user message.
-# False : document in the system message, so it is a shared prefix across all
-#         three roles and provider caching applies.
-#
-# False is much cheaper but measurably weakens role separation: physician and
-# student answers converged to 0.89-0.92 similarity, against 0.65-0.79 with
-# True. Answers that fail differentiation cost more than the caching saves.
+# True: role prompt in the system message, document in the user message.
+# False: document in the system message, shared across all three roles, so
+# provider caching applies — cheaper, but role separation weakens badly
+# (physician/student similarity 0.89-0.92, against 0.65-0.79 with True).
 ROLE_PROMPT_IN_SYSTEM = True
 
 # Used only when ROLE_PROMPT_IN_SYSTEM is False.
@@ -275,14 +258,10 @@ DOC_SYSTEM_PREAMBLE = (
     "the next message.\n\nSOURCE DOCUMENT:\n"
 )
 
-# Required content per role, checked by Stage 2. Derived from the role
-# profiles: CanMEDS 2015 for the physician, ANA Scope of Practice for the
-# nurse, GMC Outcomes for Graduates for the student.
-#
-# The physician and student first items were both reworded after they caused
-# most of the Stage 2 failures — each demanded something the source documents
-# often do not contain (a diagnosis where the clinical picture is already
-# established; pathophysiology where the guideline gives only recommendations).
+# Required content per role, checked by Stage 2. From CanMEDS 2015 (physician),
+# ANA Scope of Practice (nurse), GMC Outcomes for Graduates (student). The
+# physician and student first items were reworded after causing most Stage 2
+# failures by demanding content the source documents often lack.
 CHECKLISTS = {
     "physician": [
         "Addresses the clinical situation at the level of a decision-maker: "

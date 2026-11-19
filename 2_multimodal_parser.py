@@ -1,27 +1,21 @@
 """
 2_multimodal_parser.py — turn guideline PDFs into clean text.
 
-For each PDF in data/guidelines_raw/, every page is handled in one of three
-ways:
+Every page of every PDF in data/guidelines_raw/ is handled one of three ways:
 
   noise   dropped (references, acknowledgements, author lists, boilerplate)
-  text    the text layer is extracted directly by PyMuPDF and kept
-  visual  the page is rendered as an image, a vision model converts the
-          figure or table to structured text, and a model from a DIFFERENT
-          vendor checks that conversion against the same image
+  text    the text layer is read straight out of the PDF and kept
+  visual  the page is rendered as an image, a vision model turns the figure or
+          table into text, and a model from a different vendor checks it
 
-A page can hold both prose and a table. Its text is always kept; only the
-figure conversion is subject to verification, and a rejected figure does not
-cost the page its text.
+A page's prose is always kept; only a figure conversion can be rejected.
 
-Verification applies to figure extraction only. Text pages are read mechanically
-from the PDF's own text layer, so there is nothing for a second model to check.
-The unverified risk is misclassification: a page holding an important table but
-labelled "text" loses that table's layout, and no verifier would catch it.
+Only figures are verified, because text comes mechanically out of the PDF. The
+unverified risk is misclassification: a page holding an important table but
+labelled "text" loses that table's layout, and no verifier sees it.
 
-A ledger (data/enrichment_ledger.csv) records every document processed, with
-the models used, so re-running skips work already done. Delete the ledger to
-force reprocessing.
+The ledger (data/enrichment_ledger.csv) records what has been processed, so
+re-running skips it. Delete the ledger to force a reprocess.
 
 RUN:  python 2_multimodal_parser.py
 """
@@ -46,21 +40,14 @@ from pipeline_utils import (
 
 load_dotenv(dotenv_path=os.path.join(C.ROOT_DIR, ".env"))
 
-VECTOR_DRAWING_HINT_THRESHOLD = 8
+VECTOR_DRAWING_HINT_THRESHOLD = 8 # below this, drawings are usually just rules and borders
 LEDGER_FIELDS = ["doc_title", "source_file", "exact_hash", "normalized_hash",
                  "date_processed", "mode", "pages_kept", "visual_kept",
                  "visual_excluded", "visual_not_extracted", "noise_dropped",
                  "classify_model", "vision_model", "verify_model",
                  "provider"]
 
-# Which inference provider served the models for this run.
-#
-# Serving PRECISION (FP8 / BF16 / etc) is deliberately NOT recorded here.
-# A single value cannot describe three different models, and precision is a
-# property of how a third party serves a model rather than anything this
-# pipeline sets. It is recorded per model in VERIFICATION.md instead, under
-# "Serving precision", alongside the commit IDs and licences.
-PROVIDER = "deepinfra"
+PROVIDER = "deepinfra" # serving precision is per model — see VERIFICATION.md
 
 
 # ---------------- Stage A: PDF handling ----------------
@@ -69,6 +56,7 @@ def open_pdf(path):
 
 
 def page_has_visual(page):
+    """Embedded image, or enough vector drawings to be a real figure."""
     if page.get_images(full=True):
         return True
     try:
@@ -88,6 +76,8 @@ def list_pdfs(folder):
 
 
 def normalize(text):
+    """Lowercase letters, digits and single spaces only: used for the
+    duplicate-detection hash, so spacing changes don't look like new content."""
     return re.sub(r"[^a-z0-9 ]", "", re.sub(r"\s+", " ", text.lower())).strip()
 
 
@@ -156,26 +146,12 @@ def clean_text(text, recurring_lines):
 
 
 def strip_front_matter(text, max_scan_lines=80):
-    """Remove journal front matter sitting before the article body.
+    """Cut the journal front matter sitting before the article body.
 
-    Front matter means the editor and reviewer names, correspondence address,
-    citation block and copyright notice that journals print before the article
-    starts. It is not clinical content and should not reach question
-    generation.
-
-    The cut is made at the first real article heading - Abstract, Introduction,
-    Background or Summary - found within the first `max_scan_lines` lines. The
-    scan is limited because a guideline whose Introduction heading appears deep
-    in the document would otherwise lose everything before it.
-
-    If no heading is found the text is returned unchanged. An earlier version
-    fell back to searching for markers such as CITATION, ACCEPTED or an @ sign
-    and cutting at the last match, but this matched ordinary clinical prose:
-    in one guideline the phrase "To strengthen methodological consistency, all
-    members..." was matched at line 30, which would have deleted the opening of
-    the document. Leaving front matter in place is harmless - it is a few lines
-    in a document of tens of thousands of characters, and the page classifier
-    already drops most of it as noise. Deleting clinical content is not.
+    The cut is made at the first line that is exactly Abstract, Introduction,
+    Background or Summary, within the first `max_scan_lines` lines. If no such
+    heading is found the text is returned unchanged, leaving front matter in
+    is harmless, deleting clinical content is not.
     """
     lines = text.splitlines()
     body_headings = re.compile(
@@ -192,12 +168,10 @@ def strip_front_matter(text, max_scan_lines=80):
 def parse_verdict(raw):
     """Return (validated, reason).
 
-    FAILS CLOSED. The old implementation was a substring test that accepted
-    'NOT VALIDATED - ...' as validated, because that string contains
-    'VALIDATED' and not 'DISAGREE'. Negations are now checked BEFORE the
-    positive token, and anything unrecognised counts as a non-validation:
-    silently trusting an unparseable verdict is exactly the failure the
-    verification step exists to prevent."""
+    Fails closed: only a reply beginning with VALIDATED counts as validated.
+    Anything unrecognised is a rejection, since silently trusting an unreadable
+    verdict defeats the point of verifying at all.
+    """
     text = (raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
@@ -286,7 +260,7 @@ class EnrichmentLedger:
         if os.path.exists(path):
             with open(path, newline="", encoding="utf-8") as f:
                 self.rows = list(csv.DictReader(f))
-            # Tolerate rows written by the old 8-column 2b_text_enrich schema.
+            # Fill in any columns a ledger written by an earlier version lacks.
             for r in self.rows:
                 for k in LEDGER_FIELDS:
                     r.setdefault(k, "")
@@ -441,15 +415,10 @@ class Enricher:
             label = classify_page(self.client, self.cache, self.classify_system,
                                   text, has_visual)
 
-            # Silent-loss check. PyMuPDF found images or vector drawings on
-            # this page, but the classifier decided it holds no clinically
-            # important visual content. If that judgement is wrong, the page's
-            # text is kept but the table's LAYOUT is lost - and no verifier
-            # ever sees it, because no extraction was attempted.
-            #
-            # This is the one path where content can disappear without any
-            # record. Logging it does not prevent the loss, but it makes the
-            # rate measurable rather than assumed.
+            # Silent-loss check. PyMuPDF saw graphics here but the classifier
+            # called the page text, so no extraction was attempted and no
+            # verifier ever sees it. Logging does not prevent the loss, but it
+            # makes the rate measurable.
             if has_visual and label == "text":
                 stats["visual_not_extracted"] += 1
                 self.log.record(stem, "enrich_visual_not_extracted", None,
@@ -473,11 +442,9 @@ class Enricher:
                     self.client, self.cache, self.vision_system, png)
 
                 if extract_cut:
-                    # The extraction stopped mid-table because it hit the token
-                    # limit. That is a configuration problem, not a bad reading,
-                    # and it must be logged as such - otherwise the verifier
-                    # rejects the half-written table and it looks like an
-                    # extraction failure. Raise MAX_TOKENS_VISION if this appears.
+                    # Hit the token limit mid-table: a configuration problem,
+                    # not a bad reading. The log marks it infrastructure, though
+                    # it still counts in visual_excluded. Raise MAX_TOKENS_VISION.
                     self.log.record(stem, "enrich_extract_truncated", None,
                                     f"extraction hit MAX_TOKENS_VISION "
                                     f"({C.MAX_TOKENS_VISION}); raise the limit",

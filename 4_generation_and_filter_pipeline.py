@@ -156,9 +156,9 @@ class FilterPipeline:
                     finished.add(rec["id"])
         return finished
 
-    # ---------- encoders (Stage 4, EN/DE) ----------
+    # ---------- encoders (Stage 4) ----------
     def _encoder(self, language):
-        name = C.EMBED_MODEL_DE if language == "de" else C.EMBED_MODEL_EN
+        name = C.EMBED_MODEL_EN
         if name not in self._encoders:
             self._encoders[name] = SentenceTransformer(name)
         return self._encoders[name]

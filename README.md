@@ -1,14 +1,44 @@
-ICU-RoleQA: dataset construction pipeline
-=========================================
+ICU-ROLEQA: daatset construction pipeline
+-----------------------------------------
 
-Code that builds ICU-RoleQA, a dataset of role-specific question and answer
-triples derived from published intensive care guidelines. Each question is
-answered three times: for a physician, for an ICU nurse, and for a medical
-student. The three answers share a question and a source document, so what
-differs between them is role.
+This repository contains the code used to create ICU-RoleQA. It is a datset of question-answer triples based on published open source intensive care guidelines. Each question has three answers, written for a physician, an ICU nurse and a medical student. All three answers are based on the same question and source guideline, but are adapted to the responsibilities of each role.
 
-The dataset itself is not in this repository. It is published on PhysioNet:
-[ADD PHYSIONET LINK]
+
+What is here:
+-------------
+    2_multimodal_parser.py: 
+    turns guideline PDFs into clean text, page by page    
+
+    3_generate_questions.py: 
+    generates clinical questions from each guideline
+
+    4_generation_and_filter_pipeline.py: 
+    generates the three role answers and runs the staged filter 
+
+    5_deduplication_questions.py:
+    reports near duplicate questions, it's supposed to be run after generating questions. This step is OPTIONAL and is for users who want to examine similarities between generated questions.
+
+    build_squad.py:
+    writes the SQuAD-format release file from the master dataset
+
+    config.py:
+    models, thresholds, paths, and all the settings
+
+    pipeline_utils.py:
+    shared helpers
+
+    prompts/:
+    every prompt used for generation and judging
+
+    sources.csv:
+    the source guidelines: filename, title, URL, licence, date accessed and domain
+
+    check_sources.py:
+    checks sources.csv against the files on disc
+
+    sample for review
+
+    
 
 
 What is here
