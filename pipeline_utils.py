@@ -1,14 +1,5 @@
-"""
-pipeline_utils.py — the crash-safety + reproducibility toolbox.
-
-The main pipeline imports these helpers. Four ideas:
-  1. ATOMIC WRITES  — write to a temp file, then swap it in. A crash never
-     leaves a half-written file.
-  2. APPEND-ONLY JSONL — one line per finished record; a crash costs at most
-     the last line.
-  3. RESPONSE CACHE — save each raw API response keyed by the exact request,
-     so you can resume after a crash without re-paying.
-  4. PROVENANCE — every call records model, seed, fingerprint, checksums, usage.
+"""Shared helpers: atomic writes, append-only records, the response cache and
+the provenance-logging API wrappers. See README.
 """
 
 import os
@@ -17,11 +8,9 @@ import time
 import hashlib
 from datetime import datetime, timezone
 
-
 # ---------- hashing / prompts ----------
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
 
 def load_prompt(path: str):
     """Read a prompt file; return (text, checksum) so the checksum is meaningful."""
@@ -29,23 +18,12 @@ def load_prompt(path: str):
         text = f.read()
     return text, sha256_text(text)
 
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
-
-# ---------- 1. atomic writes ----------
+# ---------- atomic writes ----------
 def atomic_write_text(path: str, text: str):
-    """Write text so a crash can never leave a partial or corrupt file.
-
-    The text goes to a temporary file first, is forced to disk, and only then
-    replaces the target. os.replace is atomic, so any interruption leaves
-    either the complete old file or the complete new one.
-
-    The try/finally removes the temporary file if the write fails partway -
-    otherwise a full disk or a permissions error would leave stray .tmp files
-    behind.
-    """
+    """Write a file in one step, so a crash cannot leave it half written."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     try:
@@ -61,12 +39,10 @@ def atomic_write_text(path: str, text: str):
             except OSError:
                 pass          # nothing useful to do if cleanup itself fails
 
-
 def atomic_write_json(path: str, obj):
     atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2))
 
-
-# ---------- 2. append-only JSONL with resume ----------
+# ---------- append-only records with resume ----------
 class JsonlSink:
     """Append-only record store. On open it reads existing ids, so a re-run
     skips finished work. One flush+fsync per record: a crash costs one line."""
@@ -109,11 +85,10 @@ class JsonlSink:
     def count(self) -> int:
         return len(self._seen)
 
-
-# ---------- 3. raw-response cache ----------
+# ---------- raw-response cache ----------
 class ResponseCache:
-    """Disk cache of raw API responses keyed by the exact request. Enables
-    free crash recovery and an audit trail. Delete the folder to force fresh."""
+    """Disk cache of raw API responses keyed by the exact request.
+    Delete the folder to force fresh calls."""
 
     def __init__(self, cache_dir: str):
         self.cache_dir = cache_dir
@@ -123,11 +98,7 @@ class ResponseCache:
         return sha256_text(json.dumps(request, sort_keys=True, ensure_ascii=False))
 
     def get(self, request: dict):
-        """Return the cached entry for this request, or None if there isn't one.
-
-        An unreadable file is treated as a miss rather than an error, so one
-        damaged cache entry costs a single API call instead of ending the run.
-        """
+        """The cached entry for this request, or None."""
         p = os.path.join(self.cache_dir, self._key(request) + ".json")
         if not os.path.exists(p):
             return None
@@ -138,13 +109,7 @@ class ResponseCache:
             return None
 
     def put(self, request: dict, response: dict, max_stored_chars: int = 2000):
-        """Key on the FULL request, but store a redacted copy.
-
-        Without redaction every cached call stores its own copy of the whole
-        ~77k-char source document. At 6000 questions x 3 roles x several judge
-        calls that is multiple GB of duplicated text. Long message contents are
-        replaced by their sha256 plus a short head, which preserves the audit
-        trail (you can prove which document was sent) without the bulk."""
+        """Key on the FULL request, store a redacted copy. See README."""
         key = self._key(request)
         stored = json.loads(json.dumps(request))  # deep copy
         for msg in stored.get("messages", []):
@@ -174,24 +139,18 @@ class ResponseCache:
         atomic_write_json(p, {"request": stored, "response": response,
                               "cached_at": utc_now()})
 
-
-# ---------- 4. provenance-logging chat wrapper (retry + cache) ----------
+# ---------- chat wrapper (cache + retry + provenance) ----------
 def chat_completion(client, *, model, system, user, temperature, seed,
                     max_tokens, cache: ResponseCache = None,
                     max_backoff_retries: int = 6):
-    """Call the chat API; return (text, provenance). Retries transient errors
-    with exponential backoff so one hiccup doesn't kill an overnight run."""
-    # NOTE: `max_tokens`, not `max_completion_tokens`. The latter is an
-    # OpenAI-specific parameter; DeepSeek and DeepInfra expect `max_tokens` and
-    # may ignore or reject the OpenAI spelling, in which case the token cap was
-    # never actually being applied. Verify on a single call before a full run.
+    """Call the chat API; return (text, provenance). Retries on failure."""
     request = {
         "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "max_tokens": max_tokens,
+        "max_tokens": max_tokens,   # not max_completion_tokens: ignored here
         "temperature": temperature,
         "seed": seed,
     }
@@ -199,9 +158,6 @@ def chat_completion(client, *, model, system, user, temperature, seed,
     if cache is not None:
         hit = cache.get(request)
         if hit is not None:
-            # Entries written by earlier versions may not have every field.
-            # Ignore anything that doesn't look right and call the API instead
-            # of failing on a missing key.
             resp = hit.get("response") or {}
             if "text" in resp:
                 return resp["text"], resp.get("provenance", {})
@@ -230,10 +186,7 @@ def chat_completion(client, *, model, system, user, temperature, seed,
             return text, provenance
         except Exception as e:
             # A wrong API key, an unknown model name, or a malformed request
-            # will never succeed on retry. Fail immediately rather than
-            # waiting through six backoff delays for an error that cannot
-            # resolve itself. Rate limits (429) and server errors (5xx) are
-            # still retried, which is what the backoff is for.
+            # will never succeed on retry. Rate limits and server errors will.
             if getattr(e, "status_code", None) in (400, 401, 403, 404, 422):
                 raise
             last_err = e
@@ -241,11 +194,10 @@ def chat_completion(client, *, model, system, user, temperature, seed,
             delay = min(delay * 2, 60)
     raise RuntimeError(f"chat_completion failed after retries: {last_err}")
 
-
 # ---------- drop / statistics logger ----------
 class DropLog:
-    """Append-only log of every discarded item with stage + reason. Build your
-    thesis construction statistics as you go — hard to reconstruct later."""
+    """Append-only log of every discarded item, with its stage and reason.
+    This is where the construction statistics come from."""
 
     def __init__(self, path: str):
         self.path = path
@@ -259,24 +211,12 @@ class DropLog:
             f.flush()
             os.fsync(f.fileno())
 
-# ---------- 5. vision / multimodal wrapper (OpenAI-compatible providers) ----------
+# ---------- vision wrapper (cache + retry + provenance) ----------
 def vision_completion(client, *, model, system, user_text, image_b64=None,
                       temperature, seed, max_tokens, cache: ResponseCache = None,
                       kind="vision", max_backoff_retries: int = 6):
-    """One multimodal chat call against an OpenAI-compatible endpoint.
-
-    Replaces the old separate Gemini and OpenAI code paths. `kind` is carried
-    into the cached request so audit tooling can select verify/vision/classify
-    entries later (audit_verify_cache.py relies on this).
-
-    Returns (text, finish_reason). finish_reason is "length" when the model ran
-    out of tokens before finishing - the caller must check this, because a
-    half-written table is not the same as a badly-read one and should not be
-    treated as a quality failure.
-
-    Unlike the old OpenAI vision path, temperature and seed ARE sent here —
-    that path ran at default temperature because the model rejected 0, which
-    left figure extraction non-reproducible."""
+    """Call the vision API with an optional page image; return (text, finish_reason).
+    length means the reading was cut off, not wrong."""
     content = [{"type": "text", "text": user_text}]
     if image_b64:
         content.append({
@@ -293,7 +233,7 @@ def vision_completion(client, *, model, system, user_text, image_b64=None,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "seed": seed,
-        "kind": kind,          # cache-key discriminator, stripped before sending
+        "kind": kind,            # cache key only; removed before sending
     }
 
     if cache is not None:
@@ -313,9 +253,6 @@ def vision_completion(client, *, model, system, user_text, image_b64=None,
             text = (r.choices[0].message.content or "").strip()
             finish_reason = r.choices[0].finish_reason
 
-            # Same provenance fields as chat_completion, so enrichment calls
-            # are traceable to the same standard as generation calls: which
-            # prompt was used, how many tokens, which response.
             provenance = {
                 "model": model,
                 "kind": kind,
@@ -340,10 +277,8 @@ def vision_completion(client, *, model, system, user_text, image_b64=None,
                 })
             return text, finish_reason
         except Exception as e:
-            # Same fail-fast rule as chat_completion: client errors never
-            # resolve on retry.
             if getattr(e, "status_code", None) in (400, 401, 403, 404, 422):
-                raise
+                raise   # client errors never resolve on retry
             last_err = e
             time.sleep(delay)
             delay = min(delay * 2, 60)

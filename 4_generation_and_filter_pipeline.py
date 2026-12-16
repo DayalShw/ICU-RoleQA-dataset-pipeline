@@ -1,41 +1,11 @@
-"""
-4_generation_and_filter_pipeline.py - generate three role answers per question
-and filter them.
+"""Generate three role answers per question and filter them.
 
-For each question in data/question_pool.jsonl:
+Reads data/question_pool.jsonl, writes accepted triples to
+data/dataset_master.jsonl. Re-running skips questions already there, so an
+interrupted run can be resumed.
 
-  Stage 0   pre-filter: is this question worth answering at all? One cheap
-            judge call, before any answer is generated.
-
-  Then, for each of the three roles, an answer is generated and checked:
-
-  preproc   any "As a nurse," style opener is stripped, so every check below
-            sees clinical content rather than boilerplate
-  Stage 1   faithfulness - are the answer's claims supported by the source?
-  Stage 2   comprehensiveness - does it contain the required content for its role?
-  Stage 3   role boundary - does it stay within that role's scope of practice?
-  Stage 5   fluency, and a word count recorded as metadata
-
-  Stage 4   role differentiation - runs last, comparing all three answers to
-            each other, because it needs all three to exist
-
-What happens on failure:
-  Stage 1, 2 fail        regenerate with a note naming the problem
-  Stage 3 violation      regenerate, quoting the offending sentence
-  Stage 3 borderline     accepted, listed for expert review
-  Stage 4 fail           the whole question is dropped; the problem is the
-                         question, not the answers
-  Stage 5 fluency fail   regenerate, asking for a clearer rewrite
-  Stage 5 over-length    accepted, word count recorded
-
-Three failed attempts and the answer is discarded. Where some roles pass and
-others fail, the passing answers are still written to the per-role training
-files - Phase 2 trains each adapter on its own role's answers alone.
-
-Accepted triples go to data/dataset_master.jsonl. Re-running skips questions
-already there, so an interrupted run can be resumed.
-
-RUN:  python 4_generation_and_filter_pipeline.py
+Stages run 0, 1, 2, 3, 5, then 4: differentiation compares all three answers,
+so it needs them all to exist first. See README.
 """
 
 import os
@@ -57,17 +27,11 @@ load_dotenv(dotenv_path=os.path.join(C.ROOT_DIR, ".env"))
 
 
 def leading_token(text):
-    """First bare word of a judge reply, upper-cased, stripped of markdown and
-    punctuation.
+    """First bare word of a judge reply, upper-cased and stripped of markdown.
 
-    Judge verdicts MUST be read from the leading token, never by searching the
-    whole reply for a keyword. 'The answer does not PASS' contains 'PASS';
-    'NOT VALIDATED' contains 'VALIDATED'. A substring test on either one
-    accepts content the judge actually rejected.
-
-    Reading only the first word means an off-format reply is rejected rather
-    than misread. That is the safe direction: a good answer is lost and shows
-    up in the drop log, instead of a bad answer silently entering the dataset.
+    Verdicts must be read from the leading token, never by searching the whole reply:
+    'The answer does not PASS' contains 'PASS'. An off-format reply is then rejected rather than
+    misread, which loses a good answer to the drop log instead of letting a bad one into the dataset.
     """
     t = (text or "").strip()
     if t.startswith("```"):
@@ -83,9 +47,8 @@ def leading_token(text):
 
 
 class FilterPipeline:
+    """Generates the three role answers for a question and runs every check."""
     def __init__(self):
-        # Key names come from config.py, not from this file, so switching
-        # provider is a one-line config edit rather than a hunt through code.
         key = os.getenv(C.GEN_API_KEY_ENV)
         if not key or "paste-your" in key or "your_actual" in key:
             raise ValueError(f"{C.GEN_API_KEY_ENV} missing/placeholder in .env")
@@ -107,10 +70,8 @@ class FilterPipeline:
         self.drops = DropLog(os.path.join(C.LOG_DIR, "drops.jsonl"))
         self.review = JsonlSink(C.REVIEW_PATH, id_key="id")
 
-        # One file per role, for Phase 2 Paradigm A adapter training. An answer
-        # that passed every per-role check is usable training data for that
-        # role's adapter even if another role's answer for the same question
-        # failed, because each adapter trains on question -> its own answer.
+        # One file per role: an answer that passed its own checks is still
+        # usable even if another role's answer for the same question failed.
         os.makedirs(C.ROLE_PAIRS_DIR, exist_ok=True)
         self.role_pairs = {
             role: JsonlSink(C.role_pairs_path(role), id_key="id")
@@ -123,22 +84,14 @@ class FilterPipeline:
             self.prompts[name] = text
             self.prompt_hashes[name] = h
 
-        self._encoders = {}  # lazily loaded, per language
-
-        # Review notes are collected here during processing and written only
-        # if the whole triple is accepted. Initialised here so the list always
-        # exists, whatever order the methods are called in.
+        self._encoders = {}  # loaded on first use
+        # Review notes, written only if the whole QA pair is accepted.
         self._pending_review = []
-
-        # Questions that already reached a final outcome in an earlier run.
         self.finished = self._load_finished()
 
     def _load_finished(self):
-        """Questions a previous run already finished without accepting them:
-        prefiltered, partial, or dropped at Stage 4.
-
-        Only accepted triples are in the master file, so without this every
-        run would retry all of these from scratch.
+        """Questions an earlier run rejected for good: the master file holds
+        only accepted QA pairs, so without this every run would retry all of these from scratch.
         """
         finished = set()
         if C.RETRY_FAILED_QUESTIONS:
@@ -157,7 +110,7 @@ class FilterPipeline:
         return finished
 
     # ---------- encoders (Stage 4) ----------
-    def _encoder(self, language):
+    def _encoder(self):
         name = C.EMBED_MODEL_EN
         if name not in self._encoders:
             self._encoders[name] = SentenceTransformer(name)
@@ -165,13 +118,7 @@ class FilterPipeline:
 
     # ---------- generation (with optional corrective revision note) ----------
     def _generate_answer(self, role, question, context, revision_note=""):
-        """Generate one role answer. Message layout is controlled by
-        C.ROLE_PROMPT_IN_SYSTEM - see the long note in config.py.
-
-        The two layouts trade role-instruction strength against cost: putting
-        the document first makes it a cacheable shared prefix, but demotes the
-        role prompt from the system message to the user message.
-        """
+        """Generate one role answer. The role prompt is the system message."""
         if C.ROLE_PROMPT_IN_SYSTEM:
             # Role instruction in SYSTEM - strongest role conditioning.
             system = self.prompts[role]
@@ -209,22 +156,10 @@ class FilterPipeline:
         return text.strip()
 
     def _send_for_expert_review(self, qid, stage, role, reason, extra=None):
-        """Queue a case where automated judgement was UNCERTAIN, not wrong.
+        """Queue a case the automated check could not decide, not a reject.
 
-        These are not rejects. A borderline boundary verdict or a
-        near-threshold similarity means the automated check could not decide,
-        which is exactly where clinical expertise adds value.
-
-        NOT WRITTEN IMMEDIATELY. Entries are held in _pending_review and
-        committed only when the whole triple is accepted (see _commit_review).
-
-        Why: conciseness is checked while generating an individual answer, but
-        differentiation is checked afterwards across all three. Writing on the
-        spot meant that a triple listed for an over-length student answer, and
-        then dropped for insufficient role differentiation, left an entry
-        behind pointing at a triple absent from the dataset. An expert would
-        have reviewed discarded content, and the "listed for review" count
-        would have been inflated.
+        Held until the whole QA pair is accepted, so a dropped Qa pair leaves no
+        review entry behind (see _commit_review).
         """
         self._pending_review.append({
             "id": f"{qid}__{stage}__{role}",
@@ -233,7 +168,7 @@ class FilterPipeline:
         })
 
     def _commit_review(self):
-        """Write queued review entries. Called ONLY after a triple is accepted."""
+        """Write queued review entries. Called ONLY after a QA pair is accepted."""
         for entry in self._pending_review:
             if self.review.has(entry["id"]):
                 continue                # already listed for this qid+stage+role
@@ -244,14 +179,7 @@ class FilterPipeline:
     def _discard_review(self):
         """Record queued review entries as drops, then clear them.
 
-        Called when the triple is NOT accepted. The entries are written to the
-        drop log rather than thrown away: a borderline boundary verdict is a
-        fact about the judge's uncertainty, and it happened whether or not the
-        triple later survived.
-
-        Without this, borderline rates could only be counted among ACCEPTED
-        triples - a biased sample, since it excludes every case where the
-        answer was borderline AND something else went wrong.
+        Logged rather than discarded, so borderline rates are not counted only among accepted QA pair.
         """
         for entry in self._pending_review:
             self.drops.record(
@@ -260,16 +188,12 @@ class FilterPipeline:
                 {**entry.get("extra", {}), "triple_accepted": False})
         self._pending_review = []
 
-    def _write_role_pair(self, qid, role, question, answer, verdicts,
-                         licence_info, doc_title, language,
-                         differentiation_verified, sims=None):
+    def _write_role_pair(self, qid, role, question, answer, verdicts,licence_info,
+                         doc_title, language, differentiation_verified, sims=None):
         """Append one question -> single-role answer pair to that role's file.
 
-        differentiation_verified is False when the answer was salvaged from a
-        triple that never completed, so Stage 4 could not run. Those pairs are
-        valid for TRAINING a single-role adapter but must be excluded from the
-        TEST split, because the 3x3 cross-target evaluation compares one role's
-        output against all three gold standards for the same question.
+        differentiation_verified is False when Stage 4 never ran, because the QA pair did not complete.
+        Those pairs can train a single-role adapter but must stay out of the test split.
         """
         rid = f"{qid}__{role}"
         if self.role_pairs[role].has(rid):
@@ -299,12 +223,7 @@ class FilterPipeline:
     def stage0_prefilter(self, question):
         """Decide whether a question is worth answering at all.
 
-        One cheap judge call. Discarding a weak question here costs a single
-        call; discovering it after generating three answers costs roughly
-        fifty times that.
-
-        The judge sees the question only, not the source document. That keeps
-        the call cheap, and grounding is enforced later by Stage 1 anyway.
+        One cheap judge call, on the question alone. The document is not sent: grounding is enforced later by Stage 1.
         """
         v = self._judge("judge_prefilter", f"QUESTION:\n{question}")
         return leading_token(v) == "KEEP", v.strip()
@@ -313,12 +232,7 @@ class FilterPipeline:
     def _claim_fraction(self, answer, context):
         """Return (score, parse_ok).
 
-        parse_ok is False when the judge's reply could not be read as claim
-        JSON. Previously BOTH an unreadable reply and a genuinely unsupported
-        answer returned 0.0, so a judge formatting glitch was auto-rejected and
-        written to the drop log as a hallucination. That inflates the reported
-        hallucination rate with what is really a tooling failure, and it
-        corrupts any threshold calibrated against those scores.
+        parse_ok is False when the reply could not be read as claim JSON, so a formatting glitch is not recorded as a hallucination.
         """
         raw = self._judge("judge_faithfulness_claims",
                           f"CONTEXT:\n{context}\n\nANSWER:\n{answer}")
@@ -337,21 +251,9 @@ class FilterPipeline:
     def stage1_faithful(self, question, answer, context):
         """Return (ok, score, feedback).
 
-        score is a fraction between 0 and 1 - the proportion of the answer's
-        claims supported by the source. It is None when no fraction could be
-        computed, which happens if the claim judge's JSON was unreadable and
-        the binary judge decided instead. None rather than a sentinel number,
-        so an unscored answer cannot be averaged in with the real scores.
-
-        Two judges are available:
-          claim judge   decomposes the answer into atomic claims and returns
-                        JSON, giving a graded score
-          binary judge  answers YES or NO, far more reliable to parse
-
-        The binary judge is a FALLBACK, not a retry. Regenerating after an
-        unreadable reply reproduces the identical request, hits the response
-        cache, and returns the identical broken reply - so a judge formatting
-        glitch would cost a sound answer for no reason.
+        score is the proportion of claims supported, or None when the claim judge's reply was unreadable
+        and the binary judge decided instead, so an unscored answer is never averaged in.
+        The binary judge is a fallback, not a retry: retrying would hit the cache and return the same unreadable reply.
         """
         score, parse_ok = self._claim_fraction(answer, context)
 
@@ -363,9 +265,7 @@ class FilterPipeline:
                 return True, None, "claim-judge unparseable; binary judge: YES"
             if tok == "NO":
                 return False, None, f"claim-judge unparseable; binary judge: {v}"
-            # Neither judge produced a readable verdict. Fail closed rather
-            # than admit unchecked content, and mark it as infrastructure so
-            # it does not inflate the reported hallucination rate.
+            # Fail closed: unchecked content must not enter the dataset.
             return None, None, f"both faithfulness judges unreadable: {v[:120]}"
 
         if score >= C.FAITHFULNESS_HIGH:
@@ -380,28 +280,8 @@ class FilterPipeline:
     def stage2_comprehensive(self, role, answer):
         """Check the answer contains every required element for its role.
 
-        Two modes, selected by C.USE_PER_ITEM_COMPREHENSIVENESS.
-
-        PER-ITEM (default): each checklist item gets its own judge call
-        returning a bare YES or NO. This follows the G-Eval single-dimension
-        principle already cited in the study design and used by the boundary
-        and fluency stages.
-
-        Why it was needed: asking a 24B judge to evaluate three separate
-        criteria against a ~350-word clinical answer in one call produced
-        demonstrable false failures. Q-BB8C5D1A_030 was failed for a missing
-        diagnosis when its physician answer opened with "Diagnostic
-        assessment: ... The working diagnosis is AKI superimposed on
-        neurocritical illness." The content was there; the judge missed it
-        while tracking three criteria at once.
-
-        A false failure is expensive: it discards a sound answer, triggers a
-        full regeneration and four further judge calls, and after three
-        consecutive failures the answer is lost entirely.
-
-        COMBINED (legacy): one call judging all items together. Retained so
-        the two can be compared, since the difference in failure rate is a
-        reportable result.
+        Default is one judge call per checklist item: judging three criteria at once produced false failures.
+        The combined mode is kept behind C.USE_PER_ITEM_COMPREHENSIVENESS so the two can be compared.
         """
         items = C.CHECKLISTS[role]
 
@@ -424,34 +304,20 @@ class FilterPipeline:
 
     # ---------- Stage 3: boundary (three-way) ----------
     def stage3_boundary(self, role, answer):
+        """Check the answer stays inside the role's scope. Physician is skipped."""
         if role == "physician":
             return True, "physician has full authority; skipped"
         v = self._judge("judge_boundary", f"ROLE: {role}\n\nANSWER:\n{answer}")
-        # Was: startswith("COMPLIANT") plus substring tests. A judge replying
-        # "The answer is COMPLIANT" failed that check and was treated as a
-        # VIOLATION — regenerated three times, then dropped. Good answers lost
-        # and paid for. Read the leading token instead.
         return leading_token(v) == "COMPLIANT", v
 
     # ---------- Stage 4: role differentiation, across all three answers ----------
-    def stage4_differentiation(self, answers, language):
+    def stage4_differentiation(self, answers):
         """Compare the three role answers to each other.
 
-        Runs last of the five stages, because it needs all three answers to
-        exist. Returns (ok, similarities) where similarities holds the cosine
-        similarity of each role pair.
-
-        The threshold acts on the HIGHEST of the three pairs, following the
-        study design: every pair must be sufficiently distinct, not just the
-        average of them.
-
-        Note what this measures. Similarity between answers to the same
-        clinical question is dominated by shared vocabulary, which is
-        unavoidable. Role differentiation is measured directly by Stages 2 and
-        3; this stage guards against the narrower failure of the model
-        producing substantially the same answer three times.
+        Returns (ok, similarities) with the cosine similarity of each role pair. The threshold acts on the highest pair, not the average.
+        This guards against the model producing the same answer three times. Role differentiation itself is measured by Stages 2 and 3.
         """
-        enc = self._encoder(language)
+        enc = self._encoder()
         emb = enc.encode([answers["physician"], answers["nurse"], answers["student"]],
                          convert_to_tensor=True)
         sims = {
@@ -465,22 +331,13 @@ class FilterPipeline:
     def stage5_conciseness_fluency(self, role, answer):
         """Return (ok, kind, feedback).
 
-        Conciseness NEVER excludes an answer and never goes to expert review.
-        Word count is arithmetic: a clinician cannot tell you anything about a
-        470-word answer that len(answer.split()) has not already established.
-        Expert time is the scarcest resource in this project and belongs on
-        judgements only a clinician can make. Over-length is therefore recorded
-        as metadata on the accepted record (see word_counts / over_word_limit)
-        and reported as a dataset characteristic.
-
-        Fluency remains a hard failure, because an unreadable answer is
-        unusable regardless of length.
+        Over-length never fails an answer (recorded as metadata). Fluency is a hard failure, because an unreadable answer is unusable.
         """
         over_limit = len(answer.split()) > C.WORD_LIMITS[role]
         v = self._judge("judge_fluency", f"ROLE: {role}\n\nANSWER:\n{answer}")
         fluent = leading_token(v) == "YES"
         if not fluent:
-            return False, "fluency", v          # bad fluency stays a hard fail
+            return False, "fluency", v
         if over_limit:
             return True, "over_length", (
                 f"{len(answer.split())} words, guideline {C.WORD_LIMITS[role]} "
@@ -489,18 +346,16 @@ class FilterPipeline:
 
     # ---------- per-role generate + Stages 1,2,3,5 with corrective regen ----------
     def _produce_role_answer(self, qid, role, question, context):
+        """Generate one role's answer and run Stages 1, 2, 3 and 5 on it.
+
+        Returns (answer, provenance, verdicts), or (None, None, verdicts) if every attempt failed.
+        """
         revision = ""
         verdicts = {}
         for attempt in range(C.MAX_RETRIES):
             ans, prov = self._generate_answer(role, question, context, revision)
-
-            # TRUNCATION CHECK - must come before any quality judgement.
-            # DeepSeek V4 reasons before writing, so a low token budget can be
-            # exhausted mid-thought, returning a cut-off or empty answer.
-            # Without this check that answer would be sent to the faithfulness
-            # judge, fail, be regenerated three times and be recorded as a
-            # HALLUCINATION - corrupting the construction statistics with what
-            # is really a configuration problem.
+            # Must come first: a cut-off answer would otherwise fail the
+            # faithfulness judge and be recorded as a hallucination.
             if prov.get("finish_reason") == "length" or not ans.strip():
                 usage = prov.get("usage") or {}
                 reasoning = (usage.get("completion_tokens_details") or {}).get(
@@ -514,18 +369,10 @@ class FilterPipeline:
                 continue
 
             ok, score, fb = self.stage1_faithful(question, ans, context)
-            # score is None when the claim judge's JSON was unreadable and the
-            # binary judge decided instead. Store None rather than a number,
-            # so an unscored answer is never averaged in with the real scores.
             verdicts["faithfulness_score"] = round(score, 3) if score is not None else None
             verdicts["faithfulness"] = fb
             if ok is None:
-                # BOTH faithfulness judges returned something unreadable.
-                # Do NOT retry: the regenerated request would be byte-identical
-                # (same question, same context, same empty revision note), hit
-                # the response cache, and produce the same unusable verdict.
-                # That is what the earlier version did - three attempts
-                # milliseconds apart, no new information, answer discarded.
+                # Do NOT retry: the regenerated request would be byte-identical and cached
                 self.drops.record(qid, "1_faithfulness_judge_error", role, fb,
                                   {"attempt": attempt, "infrastructure": True,
                                    "note": "both judges unreadable; not retried"})
@@ -548,9 +395,8 @@ class FilterPipeline:
             ok, fb = self.stage3_boundary(role, ans)
             verdicts["boundary"] = fb
             if not ok:
-                # Read the leading token here too, so a VIOLATION whose quoted
-                # sentence happens to contain the word "borderline" is not
-                # mistaken for a borderline verdict and quietly accepted.
+                # Leading token, so a VIOLATION quoting the word "borderline"
+                # is not mistaken for a borderline verdict.
                 if leading_token(fb) == "BORDERLINE":
                     self._send_for_expert_review(qid, "3_boundary", role, fb)
                 else:
@@ -570,27 +416,21 @@ class FilterPipeline:
                 self.drops.record(qid, f"5_{kind}", role, fb,
                                   {"attempt": attempt, "question": question, "answer": ans})
                 continue
-
             return ans, prov, verdicts  # passed all per-role stages
-
         self.drops.record(qid, "max_retries", role, "exceeded 3 strikes")
         return None, None, verdicts
 
     # ---------- orchestration ----------
-    def process(self, qid, question, context, doc_title, language="en",
-                licence_info=None):
+    def process(self, qid, question, context, doc_title, language="en", licence_info=None):
+        """Run one question end to end.
+
+        Returns skipped, prefiltered, partial, dropped or accepted.
+        """
         if self.master.has(qid) or qid in self.finished:
             return "skipped"
-
-        # Review entries are queued here and written only if the triple is
-        # accepted, so a discarded triple never leaves an orphan behind.
         self._pending_review = []
         licence_info = licence_info or {}
 
-        # Stage 0. One cheap judge call decides whether the question is worth
-        # answering. Discarding it here costs a single call; discovering the
-        # same thing after generating three answers costs about fifty times as
-        # much.
         if C.USE_PREFILTER:
             keep, verdict = self.stage0_prefilter(question)
             if not keep:
@@ -606,13 +446,8 @@ class FilterPipeline:
                 failed_roles.append(role)
             else:
                 answers[role], provs[role], verdicts[role] = ans, prov, v
-
-        # PARTIAL TRIPLE. One or more roles failed, so Stage 4 cannot run and
-        # no complete triple exists. The answers that DID pass every per-role
-        # check are still valid training data for their own adapter, since
-        # Paradigm A trains each adapter on question -> its own answer alone.
-        # They are written to the per-role files marked as NOT
-        # differentiation-verified, and must not enter the test split.
+        # One or more roles failed, so Stage 4 cannot run. Answers that passed
+        # their own checks are still training data for their own adapter.
         if failed_roles:
             for role, ans in answers.items():
                 self._write_role_pair(qid, role, question, ans, verdicts[role],
@@ -625,16 +460,14 @@ class FilterPipeline:
             self._discard_review()
             return "partial" if answers else "dropped"
 
-        ok, sims = self.stage4_differentiation(answers, language)
+        ok, sims = self.stage4_differentiation(answers)
         if not ok:
             max_sim = max(sims.values())
             if max_sim <= C.SIMILARITY_MAX + C.SIMILARITY_REVIEW_BAND:
                 self._send_for_expert_review(qid, "4_differentiation", "all",
                                              f"borderline similarity {max_sim:.3f}", sims)
             else:
-                # The triple is degenerate, but each individual answer still
-                # passed every per-role check. Salvage them for single-role
-                # training; only the TRIPLE is unusable.
+                # Each answer passed its own checks; only the QA pair is unusable.
                 for role, ans in answers.items():
                     self._write_role_pair(qid, role, question, ans,
                                           verdicts[role], licence_info,
@@ -645,17 +478,14 @@ class FilterPipeline:
                                   "answers too similar",
                                   {"similarities": sims, "question": question,
                                    "answers": answers})
-                self._discard_review()   # triple dropped - no orphan entries
+                self._discard_review()
                 return "dropped"
 
         record = {
             "id": qid,
             "doc_title": doc_title,
             "language": language,
-            # Licence provenance, carried through from question generation.
-            # CC BY material cannot be re-released under NC terms and NC
-            # material cannot be released as CC BY, so the two partitions must
-            # stay separable all the way to publication.
+            # The CC BY and NC partitions must stay separable to publication.
             "source_license": licence_info.get("source_license", "UNKNOWN"),
             "source_partition": licence_info.get("source_partition", "UNKNOWN"),
             "source_file": licence_info.get("source_file"),
@@ -681,9 +511,6 @@ class FilterPipeline:
         }
         self.master.append(record)
         self._commit_review()   # only NOW are review entries written to disk
-
-        # Also write each answer to its per-role training file, marked as
-        # differentiation-verified since the complete triple passed Stage 4.
         for role in C.ROLES:
             self._write_role_pair(qid, role, question, answers[role],
                                   verdicts[role], licence_info, doc_title,
@@ -691,19 +518,10 @@ class FilterPipeline:
                                   sims=sims)
         return "accepted"
 
-
 def load_questions(pool_path):
-    """Yield one tuple per question, loading each source document from
-    data/enriched/ once and caching it in memory.
+    """Yield (qid, question, context, doc_title, language, licence_info).
 
-    Yields: (qid, question, context, doc_title, language, licence_info)
-
-    licence_info carries source_license and source_partition through to the
-    final dataset. Without it the CC BY / CC BY-NC split recorded at question
-    generation is lost, and separating the two releases later would mean
-    joining thousands of records back to sources.csv by filename - a join that
-    has already broken once in this project when a PDF was renamed after
-    enrichment.
+    Each source document is read from data/enriched/ once and cached. licence_info carries the CC BY / CC BY-NC split through to the dataset.
     """
     if not os.path.exists(pool_path):
         return
@@ -720,8 +538,7 @@ def load_questions(pool_path):
                 q = json.loads(line)
             except json.JSONDecodeError:
                 continue          # tolerate a torn line from a past crash
-
-            # Skip anything 5_deduplicate_questions.py marked as a duplicate.
+            # The deduplication pass is no longer part of this repository, so this field is usually absent and nothing is skipped.
             if q.get("is_duplicate"):
                 skipped_duplicates += 1
                 continue
@@ -737,8 +554,7 @@ def load_questions(pool_path):
                         with open(path, "r", encoding="utf-8") as df:
                             doc_cache[src] = df.read()
                     except OSError as e:
-                        # Do NOT crash the whole run for one missing document.
-                        # Report it once and continue with the rest.
+                        # One missing document must not stop the run.
                         if src not in missing:
                             print(f"  !! cannot read {src}: {e}")
                             print(f"     questions from this document will be skipped")
@@ -768,7 +584,6 @@ def load_questions(pool_path):
     if missing:
         print(f"  WARNING: {len(missing)} enriched document(s) could not be read.")
 
-
 if __name__ == "__main__":
     pipe = FilterPipeline()
     # Counter, not a fixed dict: adding a new outcome to process() must not
@@ -778,9 +593,7 @@ if __name__ == "__main__":
     failed = []
 
     for qid, question, context, title, lang, licence in load_questions(C.POOL_PATH):
-        # One failing question must not end the run. Accepted triples are
-        # already on disk because the master file is append-only, but without
-        # this the remaining questions would never be attempted.
+        # One failing question must not end the run.
         try:
             result = pipe.process(qid, question, context, title, lang, licence)
         except Exception as e:
@@ -831,19 +644,14 @@ if __name__ == "__main__":
     print(f"  listed for expert review  : {pipe.review.count()}")
     print(f"  drop-log entries          : {total_drops}")
     print()
-    print("  PER-ROLE TRAINING PAIRS (Phase 2 Paradigm A)")
+    print("  PER-ROLE TRAINING PAIRS")
     for role in C.ROLES:
         print(f"    {role:10} : {pipe.role_pairs[role].count()}")
-    print("    'partial' = some roles passed but the triple never completed.")
-    print("    Those pairs are marked differentiation_verified=false and are")
-    print("    valid for TRAINING only - the test split needs complete triples,")
-    print("    because the 3x3 cross-target matrix compares one role's output")
-    print("    against all three gold standards for the same question.")
+    print("    'partial' = some roles passed but the triple never completed;")
+    print("    those pairs are for training only, not the test split.")
     print(f"\n  master     : {C.MASTER_PATH}")
     print(f"  review     : {C.REVIEW_PATH}")
     print(f"  role pairs : {C.ROLE_PAIRS_DIR}/")
     if failed:
         print(f"\n  {len(failed)} question(s) errored and were not processed.")
         print("  Re-run to retry them; questions already accepted are skipped.")
-    print("\n  Run 'python sample_for_review.py' to draw a stratified sample")
-    print("  for expert review.")

@@ -1,32 +1,13 @@
 """
-3_generate_questions.py - turn each enriched guideline into a pool of
-role-differentiating clinical questions.
+turn each enriched guideline into a pool of role-differentiating clinical questions.
 
-Reads the .txt files from 2_multimodal_parser.py and appends each question to
-data/question_pool.jsonl.
-
-A document's question count follows its length, split across the nine
-categories in config.py. Without quotas the model writes whichever category is
-easiest, which means many near-identical treatment questions.
-
-Each question carries its source licence and partition from sources.csv,
-because backfilling that across thousands of questions later is not practical.
-
-The ledger (data/question_generation_ledger.csv) skips documents already done,
-matching on exact content, near-identical content, or same filename with
-different content. Delete it to force reprocessing.
-
-Question IDs come from a hash of the document text, so a re-run cannot create
-duplicates. The catch: change the enriched text and every ID changes with it,
-orphaning anything downstream that referenced the old ones.
-
-RUN:  python 3_generate_questions.py
+Reads the data/enriched/*.txt and appends to data/question_pool.jsonl. see README.
 """
-
 import os
 import re
 import csv
 import json
+import io
 
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -85,15 +66,8 @@ def parse_questions(raw):
                         "type": qtype})
     return out
 
-
 def load_source_partitions():
-    """Map enriched-document stem -> (licence, partition) from sources.csv.
-
-    Stamped onto every question so the dataset can later be split into the
-    CC BY ('open') and CC BY-NC ('nc') releases. Doing this at generation time
-    is the whole point: backfilling a licence field across thousands of
-    questions after the fact means matching them up by hand.
-    """
+    """Map each guideline's filename to (licence, partition). """
     mapping = {}
     if not os.path.exists(C.SOURCES_CSV):
         return mapping
@@ -114,7 +88,6 @@ def load_source_partitions():
             mapping[stem] = (lic, part)
     return mapping
 
-
 class GuidelineLedger:
     """Human-readable CSV record of every guideline already processed."""
 
@@ -128,15 +101,10 @@ class GuidelineLedger:
     def check(self, text, source_file):
         """Has this document been turned into questions before?
 
-        Returns (verdict, existing_row) where verdict is one of:
           "duplicate_content"   same or near-identical text already processed
-          "same_name_changed"   same filename, different content - usually an
-                                edited or newer version, which should be given
-                                a distinct filename before processing
+          "same_name_changed"   same filename, different text: usually a newer
+                                version, which needs its own filename
           "new"                 process it
-
-        Rows are read with .get() so a ledger written by an older version, or
-        one that has been hand-edited, cannot crash the run on a missing column.
         """
         exact = sha256_text(text)
         norm = sha256_text(normalize(text))
@@ -161,13 +129,11 @@ class GuidelineLedger:
         self._save()
 
     def _save(self):
-        import io
         s = io.StringIO()
         w = csv.DictWriter(s, fieldnames=LEDGER_FIELDS)
         w.writeheader()
         w.writerows(self.rows)
         atomic_write_text(self.path, s.getvalue())
-
 
 class QuestionGenerator:
     def __init__(self):
@@ -183,6 +149,11 @@ class QuestionGenerator:
         self.partitions = load_source_partitions()
 
     def generate_for_document(self, text, doc_title, source_file, language):
+        """Generate and save this document's question.
+
+        Returns (status, message, n_saved). Status is one of:
+        skipped_duplicate, skipped_name_clash, truncated, parse_error, no_questions, generated.
+        """
         verdict, existing = self.ledger.check(text, source_file)
         if verdict == "duplicate_content":
             return ("skipped_duplicate",
@@ -197,24 +168,13 @@ class QuestionGenerator:
                     f"file (e.g. add the year) and run again.", 0)
 
         doc_hash = sha256_text(text)[:8].upper()
-        # Licence partition for this document, looked up once per document.
-        # Stamped onto every question so the pool can later be split into the
-        # CC BY ('open') and CC BY-NC ('nc') releases. CC BY material cannot be
-        # re-released under NC terms, and NC material cannot be released as
-        # CC BY, so the two partitions must stay separable from the start.
         stem = doc_title_from(source_file)
         source_license, source_partition = self.partitions.get(
             stem, ("UNKNOWN", "UNKNOWN"))
         if source_partition == "UNKNOWN":
-            # Loud, not silent. An UNKNOWN partition means these questions
-            # cannot be assigned to either release, and the usual cause is an
-            # enriched .txt whose name no longer matches its PDF in sources.csv.
             print(f"   !! no licence found for '{stem}' — check sources.csv. "
                   f"Questions will be marked UNKNOWN and cannot be released.")
-        # Length-proportional total, then split across the nine categories.
-        # A flat count makes short guidelines repeat themselves and leaves long
-        # ones mostly unused; per-category quotas stop the model filling the
-        # pool with whichever category is easiest to write.
+
         word_count = len(text.split())
         n_requested = C.questions_for_length(word_count)
         quotas = C.question_quotas(n_requested)
@@ -235,7 +195,6 @@ class QuestionGenerator:
             return ("truncated",
                     "hit max_tokens — raise MAX_TOKENS_QUESTIONS or lower "
                     "QUESTIONS_PER_DOC", 0)
-
         try:
             questions = parse_questions(raw)
         except json.JSONDecodeError:
@@ -251,13 +210,13 @@ class QuestionGenerator:
                 "source_file": source_file,
                 "doc_title": doc_title,
                 "language": language,
-                "source_license": source_license,     # e.g. "CC BY 4.0"
-                "source_partition": source_partition, # "open" | "nc" | "UNKNOWN"
+                "source_license": source_license,
+                "source_partition": source_partition,
                 "metadata": {
                     "method": q["method"],
-                    "question_type": q["type"],   # taxonomy label, for per-category yield
-                    "doc_words": word_count,      # so counts can be checked against length
-                    "n_requested": n_requested,   # what was asked for vs what came back
+                    "question_type": q["type"],
+                    "doc_words": word_count,
+                    "n_requested": n_requested,
                     "doc_hash": doc_hash,
                     "source_file": source_file,
                     "prompt_checksum": self.prompt_hash,
@@ -273,11 +232,8 @@ class QuestionGenerator:
             return ("no_questions",
                     "model returned no usable questions — not recorded, "
                     "will retry on next run", 0)
-
-        # Record in the ledger only after the questions are safely written.
         self.ledger.add(doc_title, source_file, language, text, saved)
         return ("generated", f"{saved} questions", saved)
-
 
 def load_documents(enriched_dir):
     for fn in sorted(os.listdir(enriched_dir)):
@@ -287,7 +243,6 @@ def load_documents(enriched_dir):
             text = f.read().strip()
         if text:
             yield fn, text
-
 
 if __name__ == "__main__":
     if not os.path.isdir(C.ENRICHED_DIR):
@@ -301,14 +256,11 @@ if __name__ == "__main__":
         docs += 1
         title = doc_title_from(fn)
 
-        # One failing document must not end the run. Questions already written
-        # are safe because the pool is append-only, but without this the
-        # remaining documents would never be attempted.
         try:
             status, msg, n = gen.generate_for_document(
                 text, title, fn, doc_language(fn))
         except Exception as e:
-            failed.append(title)
+            failed.append(title)        # one bad document must not end the run
             print(f"!!  failed               {title}  - {e}")
             continue
 

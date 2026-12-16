@@ -1,145 +1,70 @@
+"""All settings for the pipeline, in one place. Every script imports this.
+
+RunConfig at the bottom is copied into each generated triple. The models and
+the reasons behind these settings are in VERIFICATION.md.
 """
-config.py — all pipeline settings in one place.
-
-Every script imports this module. RunConfig (bottom of file) is copied into
-each generated record, so any triple can be traced back to the settings that
-produced it.
-
-All models are open-weight and permissively licensed. Commit IDs, licences and
-how each was verified are in VERIFICATION.md.
-"""
-
 import os
 from dataclasses import dataclass, field, asdict
 
-# --- Paths ---------------------------------------------------------------
+# ----------------All the Paths ---------
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
 
 RAW_DIR        = os.path.join(DATA_DIR, "guidelines_raw")   # source PDFs
 ENRICHED_DIR   = os.path.join(DATA_DIR, "enriched")         # PDF -> clean text
-LOG_DIR        = os.path.join(DATA_DIR, "logs")
+LOG_DIR        = os.path.join(DATA_DIR, "logs")             # enrichment_log, drops are here
 CACHE_DIR      = os.path.join(DATA_DIR, "cache")            # raw API responses
 ROLE_PAIRS_DIR = os.path.join(DATA_DIR, "role_pairs")       # per-role answer files
 
-POOL_PATH        = os.path.join(DATA_DIR, "question_pool.jsonl")
-MASTER_PATH      = os.path.join(DATA_DIR, "dataset_master.jsonl")
-REVIEW_PATH      = os.path.join(DATA_DIR, "review_queue.jsonl")
-SQUAD_PATH       = os.path.join(DATA_DIR, "clinical_role_qa_squad.json")
-SOURCES_CSV      = os.path.join(ROOT_DIR, "sources.csv")
-ENRICH_LEDGER_PATH = os.path.join(DATA_DIR, "enrichment_ledger.csv")
-QGEN_LEDGER_PATH   = os.path.join(DATA_DIR, "question_generation_ledger.csv")
-
+POOL_PATH        = os.path.join(DATA_DIR, "question_pool.jsonl")                    # generatd questions
+MASTER_PATH      = os.path.join(DATA_DIR, "dataset_master.jsonl")                   # accepted triples
+REVIEW_PATH      = os.path.join(DATA_DIR, "review_queue.jsonl")                     # ids flagged for expert review
+SQUAD_PATH       = os.path.join(DATA_DIR, "clinical_role_qa_squad.json")            # base name, _open / _nc added
+SOURCES_CSV      = os.path.join(ROOT_DIR, "sources.csv")                            # licences and URL per guideline
+ENRICH_LEDGER_PATH = os.path.join(DATA_DIR, "enrichment_ledger.csv")                # PDFs that are already parsed, skip on rerun aalready parsed pdfs
+QGEN_LEDGER_PATH   = os.path.join(DATA_DIR, "question_generation_ledger.csv")       # documents already given questions
 
 def role_pairs_path(role):
     """One file per role, holding question -> single-role answer pairs."""
     return os.path.join(ROLE_PAIRS_DIR, f"{role}_pairs.jsonl")
 
-
-# --- Models --------------------------------------------------------------
-# Generation. Flash was chosen over Pro after comparing both on one guideline:
-# equal coverage and category adherence at roughly 1/14 the price.
+# --- Models ---------------------------------
+# Writes the questions and the answers.
 GEN_MODEL       = "deepseek-v4-flash"
 GEN_BASE_URL    = "https://api.deepseek.com"
 GEN_API_KEY_ENV = "DEEPSEEK_API_KEY"
-
-# Judge for all filter stages. Different model family from the generator, so
-# no model ever grades its own output.
+# Judge for all filter stages.
 JUDGE_MODEL       = "mistralai/Mistral-Small-3.2-24B-Instruct-2506"
 JUDGE_BASE_URL    = "https://api.deepinfra.com/v1/openai"
 JUDGE_API_KEY_ENV = "DEEPINFRA_API_KEY"
-
-# Enrichment. Qwen extracts figures and tables, Gemma independently verifies
-# each extraction against the same page image. Different vendors on purpose —
-# two models from one family would share the same blind spots.
-# 2_multimodal_parser.py refuses to start if VISION_MODEL == VERIFY_MODEL.
+# Enrichment. Qwen reads figures and tables, Gemma checks each reading against the same page image.
 ENRICH_BASE_URL    = "https://api.deepinfra.com/v1/openai"
 ENRICH_API_KEY_ENV = "DEEPINFRA_API_KEY"
-
-# The 235B replaced the 30B after measurement: the 30B produced a 49% verifier
-# rejection rate against 19% for the 235B on the same 11 guidelines.
 VISION_MODEL   = "Qwen/Qwen3-VL-235B-A22B-Instruct"
-
-# Tested against google/gemma-4-31B-it (the non-turbo variant): identical
-# results on the same three guidelines, so the turbo variant is kept for its
-# lower price. The remaining rejections come from the model losing track of
-# many near-identical decimals in statistical tables, not from serving
-# precision - a stronger verifier would be needed to fix them, and the loss is
-# small enough to accept.
 VERIFY_MODEL   = "google/gemma-4-31B-it-turbo"
-
-# Classification runs on every page and only decides noise/text/visual, which
-# is a much easier task than reading a dense table — so it stays on the
-# cheaper model.
+# Decides noise / text / visual for each page.
 CLASSIFY_MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct"
-
 # Sentence embeddings for the answer-similarity check. Runs locally.
 EMBED_MODEL_EN = "all-MiniLM-L6-v2"
 
-# --- API call settings ---------------------------------------------------
+# --- API call settings --------------------------------
 TEMPERATURE = 0.0
 SEED = 12345
-
-MAX_TOKENS_ANSWER = 8000
-
-# Raised from 1500. Most judges reply with a single word (median 2 tokens),
-# but the faithfulness judge returns JSON listing every claim in an answer,
-# which for a long answer ran past 1500 and was cut off mid-object. 39 of
-# 4,183 judge calls were truncated that way, producing unparseable JSON that
-# the pipeline had to treat as a judge error.
-MAX_TOKENS_JUDGE  = 4000
-
-# DeepSeek V4 reasons before writing, and those tokens count towards the
-# limit. Reasoning grows faster than output: 25 questions cost ~13,800
-# reasoning tokens, 60 ~22,600, and 80 ~33,300 - so the marginal cost per
-# question roughly doubles as the count rises. At 80 questions a run used
-# 37,660 of 48,000, and a longer document exceeded it entirely.
-#
-# Raise this before raising the per-document question counts. If a document
-# still truncates here, its question count is too high for its length and
-# QUESTION_COUNT_MAX should come down instead.
-MAX_TOKENS_QUESTIONS = 72000
-
-MAX_TOKENS_CLASSIFY = 300     # returns one line of JSON; observed max 137
-
-# Set generously on purpose. Across 57 extractions from three guidelines the
-# median was ~680 tokens and the maximum ~1,920, but those were renal,
-# antibiotic and neonatal documents. Denser sources - trauma protocols,
-# ventilator settings, drug dosing charts - can produce much larger tables,
-# and roughly 40 more guidelines are still to be processed.
-MAX_TOKENS_VISION   = 6000
-
-# Cap the number of pages processed per PDF. 0 means process the whole file.
-# Only set this to a small number for a quick test run - a capped run is
-# recorded in the ledger as mode="multimodal_partial" so it never blocks a
-# later full run of the same document.
-MAX_PAGES = 0
-
-# 1000, not higher. Raising it made verification worse: korean_crrt_2025 kept
-# 5 of 6 visual pages at 1000, 4 at 2000, 2 at 4000. More room lets the verifier
-# talk itself into rejections it cannot justify. Truncation is logged as
-# enrich_verify_truncated and treated as infrastructure, not a quality failure.
-MAX_TOKENS_VERIFY   = 1000
-
 VISION_DPI = 150
+MAX_RETRIES = 3    # attempts per role answer, each with a revision note
+# Pages per PDF; 0 is the whole file. A capped run is recorded as
+# mode="multimodal_partial" so it never blocks a later full run.
+MAX_PAGES = 0
+MAX_TOKENS_ANSWER    = 8000
+MAX_TOKENS_JUDGE     = 4000    # the faithfulness judge lists every claim
+MAX_TOKENS_QUESTIONS = 72000   # includes DeepSeek's reasoning tokens
+MAX_TOKENS_CLASSIFY  = 300     # one line of JSON
+MAX_TOKENS_VISION    = 6000    # dense tables produce long readings
+MAX_TOKENS_VERIFY    = 1000    # low on purpose: more room, worse verdicts
 
-# Attempts to produce one role answer. A failed filter stage adds a revision
-# note and the answer is generated again. Temperature is 0 and the cache keys
-# on the exact request, so a repeat with an unchanged note returns the same
-# answer rather than a new attempt.
-MAX_RETRIES = 3
-
-# --- Questions per document ----------------------------------------------
-# Buckets on enriched word count, not page count — page count is meaningless
-# once noise pages have been dropped.
-QUESTIONS_PER_DOC = 60          # used only when bucketing is off
+# --- Questions per document -------------------------------------
+QUESTIONS_PER_DOC = 60         # used only when bucketing is off
 USE_LENGTH_PROPORTIONAL = True
-
-# 80 was chosen for a ~26,000-word guideline after testing 25, 60 and 80 and
-# reading every question. Coverage kept improving at 80, but manual review
-# found the weak-question rate rising from ~5% to ~15-20%: administrative
-# questions with no bedside nursing response, and questions that had lost
-# their patient scenario. 80 still yields more usable questions than 60.
 QUESTION_COUNT_BUCKETS = [
     # (max_words_inclusive, n_questions)
     (4000,   35),
@@ -148,7 +73,6 @@ QUESTION_COUNT_BUCKETS = [
     (30000,  80),
 ]
 QUESTION_COUNT_MAX = 95
-
 
 def questions_for_length(word_count):
     """How many questions to request for a document of this length."""
@@ -159,25 +83,15 @@ def questions_for_length(word_count):
             return n
     return QUESTION_COUNT_MAX
 
-
 # --- Question taxonomy ---------------------------------------------------
-# Nine categories, based on Ely et al. (2000) and Patrick et al. (2012), with
-# monitoring and escalation added from the ANA nursing scope.
-#
-# Factual and etiology questions are excluded deliberately: all three roles
-# answer them the same way, so the triple fails role differentiation later and
-# the generation cost is wasted.
 QUESTION_TYPES_CORE      = ["treatment", "pharmacologic", "diagnostic",
                             "monitoring", "escalation"]
 QUESTION_TYPES_SECONDARY = ["procedural", "preventive", "safety"]
 QUESTION_TYPES_SPARING   = ["reasoning"]
 QUESTION_TYPES = (QUESTION_TYPES_CORE + QUESTION_TYPES_SECONDARY
                   + QUESTION_TYPES_SPARING)
-QUESTION_TYPES_EXCLUDED = ["factual", "etiology"] # enforced in prompts/generate_questions.txt
+QUESTION_TYPES_EXCLUDED = ["factual", "etiology"]
 
-# Relative share of each category when a document's question count is split up.
-# Without explicit quotas the model produces whichever category is easiest to
-# write, which in practice means many near-identical treatment questions.
 QUESTION_TYPE_WEIGHTS = {
     "treatment":     16,
     "diagnostic":    14,
@@ -190,16 +104,8 @@ QUESTION_TYPE_WEIGHTS = {
     "reasoning":      4,
 }
 
-
 def question_quotas(total):
-    """Split a question count across the categories.
-
-    Returns a list of (category, n) pairs summing exactly to `total`.
-    Largest-remainder rounding, so the parts never drift short of the whole.
-
-    These are targets, not rules — the prompt tells the model to return fewer
-    where the document cannot support a category rather than inventing filler.
-    """
+    """(category, n) pairs adding up to exactly `total`, split by weight."""
     weights = QUESTION_TYPE_WEIGHTS
     weight_sum = sum(weights.values())
     exact = {k: total * w / weight_sum for k, w in weights.items()}
@@ -210,58 +116,33 @@ def question_quotas(total):
         floors[k] += 1
     return [(k, floors[k]) for k in weights]
 
-
 # --- Filter thresholds ---------------------------------------------------
 USE_PREFILTER = True            # Stage 0: screen questions before answering
-
-# False: a question that was prefiltered, partial or dropped in an earlier run
-# is not tried again. True: retry them - only useful after a prompt change,
-# when earlier failures might now pass.
-RETRY_FAILED_QUESTIONS = False
-
-# Stage 1. Above HIGH accept, below LOW reject, in between a second judge decides.
+RETRY_FAILED_QUESTIONS = False  # retry earlier failures, after a prompt change
+# Stage 1. At or above HIGH accept, at or below LOW reject, between the two a second judge decides.
 FAITHFULNESS_HIGH = 0.85
 FAITHFULNESS_LOW  = 0.50
-
-# Stage 4. Raised from 0.82 after inspecting triples across the whole observed
-# range: answers stayed clearly role-differentiated up to 0.93, the highest
-# value seen. Similarity between answers to the same question is dominated by
-# shared clinical vocabulary, so it is a weak proxy for role differentiation —
-# that is measured directly by Stages 2 and 3. This threshold now guards only
-# against the model producing the same answer three times.
-SIMILARITY_MAX = 0.90
-SIMILARITY_REVIEW_BAND = 0.05   # 0.90-0.95: accepted, sent for expert review
-
-# Stage 5. Over-length answers are accepted and the word count recorded as
-# metadata; only poor fluency is a failure.
-WORD_LIMITS = {"physician": 450, "nurse": 300, "student": 450}
-
-# Stage 2. Judge each checklist item in its own call rather than all three at
-# once. A single call covering three criteria produced false failures on long
-# answers — one physician answer was failed for a missing diagnosis when it
-# opened with an explicit diagnostic assessment.
+# Stage 2. Judge each checklist item in its own call, not all three at once.
 USE_PER_ITEM_COMPREHENSIVENESS = True
+# Stage 4. Catches the model writing the same answer three times. Stages 2 and 3 measure role differentiation itself.
+SIMILARITY_MAX = 0.90
+SIMILARITY_REVIEW_BAND = 0.05   # 0.90-0.95 accepted, sent for expert review
+# Stage 5. Over-length answers are accepted with the count recorded; only poor fluency fails.
+WORD_LIMITS = {"physician": 450, "nurse": 300, "student": 450}
 
 # --- Answer generation ---------------------------------------------------
 ROLES = ("physician", "nurse", "student")
-
 # True: role prompt in the system message, document in the user message.
-# False: document in the system message, shared across all three roles, so
-# provider caching applies — cheaper, but role separation weakens badly
-# (physician/student similarity 0.89-0.92, against 0.65-0.79 with True).
+# False: document in the system message, shared across the three roles.
 ROLE_PROMPT_IN_SYSTEM = True
-
 # Used only when ROLE_PROMPT_IN_SYSTEM is False.
 DOC_SYSTEM_PREAMBLE = (
     "You are given the full text of one ICU clinical guideline. Everything you "
     "state must be grounded in this document. Your task instructions follow in "
     "the next message.\n\nSOURCE DOCUMENT:\n"
 )
-
 # Required content per role, checked by Stage 2. From CanMEDS 2015 (physician),
-# ANA Scope of Practice (nurse), GMC Outcomes for Graduates (student). The
-# physician and student first items were reworded after causing most Stage 2
-# failures by demanding content the source documents often lack.
+# ANA Scope of Practice (nurse), GMC Outcomes for Graduates (student).
 CHECKLISTS = {
     "physician": [
         "Addresses the clinical situation at the level of a decision-maker: "
@@ -289,8 +170,7 @@ CHECKLISTS = {
         "Step-by-step reasoning rather than a bare instruction",
     ],
 }
-
-# --- Prompt files --------------------------------------------------------
+# ----------- Prompt files ------------------------
 QUESTION_PROMPT_FILE = "prompts/generate_questions.txt"
 CLASSIFY_PROMPT_FILE = "prompts/classify_page.txt"
 VISION_PROMPT_FILE   = "prompts/vision_extract.txt"
@@ -309,10 +189,9 @@ PROMPT_FILES = {
     "judge_prefilter":              "prompts/prefilter_question.txt",
 }
 
-
 @dataclass
 class RunConfig:
-    """Snapshot of the settings that shaped a record, stored with every triple."""
+    """settings that shaped a record. It was stored with every triple."""
     gen_model: str = GEN_MODEL
     judge_model: str = JUDGE_MODEL
     vision_model: str = VISION_MODEL
@@ -321,10 +200,6 @@ class RunConfig:
     temperature: float = TEMPERATURE
     seed: int = SEED
     max_tokens_answer: int = MAX_TOKENS_ANSWER
-    # These three are recorded because each has been shown to change results,
-    # not just cost. A judge limit that was too low truncated the faithfulness
-    # JSON and inflated the measured hallucination rate; a verify limit that
-    # was too low discarded correctly extracted figures.
     max_tokens_judge: int = MAX_TOKENS_JUDGE
     max_tokens_verify: int = MAX_TOKENS_VERIFY
     max_tokens_vision: int = MAX_TOKENS_VISION

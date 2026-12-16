@@ -1,23 +1,6 @@
-"""
-2_multimodal_parser.py — turn guideline PDFs into clean text.
+""" Turn guideline PDFs into clean text.
 
-Every page of every PDF in data/guidelines_raw/ is handled one of three ways:
-
-  noise   dropped (references, acknowledgements, author lists, boilerplate)
-  text    the text layer is read straight out of the PDF and kept
-  visual  the page is rendered as an image, a vision model turns the figure or
-          table into text, and a model from a different vendor checks it
-
-A page's prose is always kept; only a figure conversion can be rejected.
-
-Only figures are verified, because text comes mechanically out of the PDF. The
-unverified risk is misclassification: a page holding an important table but
-labelled "text" loses that table's layout, and no verifier sees it.
-
-The ledger (data/enrichment_ledger.csv) records what has been processed, so
-re-running skips it. Delete the ledger to force a reprocess.
-
-RUN:  python 2_multimodal_parser.py
+Reads data/guidelines_raw/*.pdf and writes data/enriched/*.txt. See README.
 """
 
 import os
@@ -40,21 +23,16 @@ from pipeline_utils import (
 
 load_dotenv(dotenv_path=os.path.join(C.ROOT_DIR, ".env"))
 
-VECTOR_DRAWING_HINT_THRESHOLD = 8 # below this, drawings are usually just rules and borders
+VECTOR_DRAWING_HINT_THRESHOLD = 8 # a text page has a few header rules; a figure has many more
 LEDGER_FIELDS = ["doc_title", "source_file", "exact_hash", "normalized_hash",
                  "date_processed", "mode", "pages_kept", "visual_kept",
                  "visual_excluded", "visual_not_extracted", "noise_dropped",
                  "classify_model", "vision_model", "verify_model",
                  "provider"]
 
-PROVIDER = "deepinfra" # serving precision is per model — see VERIFICATION.md
-
+PROVIDER = "deepinfra" # precision differs per model, see VERIFICATION.md
 
 # ---------------- Stage A: PDF handling ----------------
-def open_pdf(path):
-    return fitz.open(path)
-
-
 def page_has_visual(page):
     """Embedded image, or enough vector drawings to be a real figure."""
     if page.get_images(full=True):
@@ -62,39 +40,30 @@ def page_has_visual(page):
     try:
         return len(page.get_drawings()) > VECTOR_DRAWING_HINT_THRESHOLD
     except Exception:
-        return False
+        return False      # unreadable drawings: keep the page as text
 
-
-def render_page_png(page, dpi=150):
+def render_page_png(page, dpi):
     return page.get_pixmap(dpi=dpi).tobytes("png")
-
 
 def list_pdfs(folder):
     if not os.path.isdir(folder):
         return []
     return [f for f in sorted(os.listdir(folder)) if f.lower().endswith(".pdf")]
 
-
 def normalize(text):
-    """Lowercase letters, digits and single spaces only: used for the
-    duplicate-detection hash, so spacing changes don't look like new content."""
+    """Lowercase letters, digits and single spaces only, so whitespace and
+    case changes do not make a document look new."""
     return re.sub(r"[^a-z0-9 ]", "", re.sub(r"\s+", " ", text.lower())).strip()
 
-
-# ---------------- Noise cleaning (headers/footers + journal metadata) ----------------
+# ---------------- Noise cleaning ----------------
 _BOILERPLATE_PATTERNS = [
     r'^\s*EDITED BY\b',
     r'^\s*REVIEWED BY\b',
     r'^\s*\*?\s*CORRESPONDENCE\b',
-
-    # Journal date lines. A date must follow, otherwise these match ordinary
-    # clinical sentences: "Accepted criteria included prior colonisation" was
-    # being deleted by a bare ^ACCEPTED pattern.
-    r'^\s*RECEIVED[:\s]+\d',
+    r'^\s*RECEIVED[:\s]+\d',        #received: 3 may 2024
     r'^\s*REVISED[:\s]+\d',
     r'^\s*ACCEPTED[:\s]+\d',
     r'^\s*PUBLISHED[:\s]+\d',
-
     r'^\s*CITATION\b',
     r'^\s*COPYRIGHT\b',
     r'^\s*DOI[:\s]',
@@ -104,18 +73,12 @@ _BOILERPLATE_PATTERNS = [
     r'^\s*\d{1,4}\s*$',
     r'^\s*Frontiers in\b',
     r'not guaranteed\s+or\s+endorsed\s+by\s+the\s+publisher',
-
-    # Page markers. These escape find_recurring_lines because the number
-    # differs on every page, so no two lines are identical and nothing looks
-    # like a repeating header. Each pattern is anchored to the whole line, so
-    # it cannot match a page reference inside a sentence.
     r'^\s*page\s+\d+\s+of\s+\d+\s*$',      # Page 2 of 16
     r'^\s*\d+\s+of\s+\d+\s*$',              # 2 of 16
     r'^\s*[-–—]\s*\d{1,4}\s*[-–—]\s*$',       # - 2 -
     r'^\s*\[\s*\d{1,4}\s*\]\s*$',           # [2]
 ]
 _BOILERPLATE_RE = re.compile('|'.join(_BOILERPLATE_PATTERNS), re.IGNORECASE)
-
 
 def find_recurring_lines(page_texts, min_frac=0.3, min_len=4):
     """Lines that appear on >= min_frac of pages are running headers/footers."""
@@ -128,7 +91,6 @@ def find_recurring_lines(page_texts, min_frac=0.3, min_len=4):
         counts.update(seen)
     threshold = max(2, int(min_frac * n))
     return {line for line, c in counts.items() if c >= threshold}
-
 
 def clean_text(text, recurring_lines):
     """Drop recurring headers/footers and known metadata lines. Conservative."""
@@ -144,15 +106,11 @@ def clean_text(text, recurring_lines):
         kept.append(s)
     return "\n".join(kept).strip()
 
-
 def strip_front_matter(text, max_scan_lines=80):
-    """Cut the journal front matter sitting before the article body.
+    """Cut the journal front matter before the article body.
 
-    The cut is made at the first line that is exactly Abstract, Introduction,
-    Background or Summary, within the first `max_scan_lines` lines. If no such
-    heading is found the text is returned unchanged, leaving front matter in
-    is harmless, deleting clinical content is not.
-    """
+    If no body heading is found the text is returned unchanged, leaving front
+    matter in is harmless, deleting clinical content is not."""
     lines = text.splitlines()
     body_headings = re.compile(
         r'^\s*(abstract|introduction|background|summary)\s*$', re.IGNORECASE)
@@ -163,15 +121,12 @@ def strip_front_matter(text, max_scan_lines=80):
 
     return text.strip()
 
-
 # ---------------- Verdict parsing ----------------
 def parse_verdict(raw):
     """Return (validated, reason).
 
-    Fails closed: only a reply beginning with VALIDATED counts as validated.
-    Anything unrecognised is a rejection, since silently trusting an unreadable
-    verdict defeats the point of verifying at all.
-    """
+    Only a reply starting with VALIDATED passes; an unreadable verdict is a
+    rejection, not a pass."""
     text = (raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
@@ -182,14 +137,12 @@ def parse_verdict(raw):
     first = text.splitlines()[0].strip()
     upper = first.upper()
 
-    # Negations FIRST — order matters.
-    if upper.startswith(("DISAGREE", "NOT VALIDATED", "NOT-VALIDATED",
-                         "INVALID", "FAIL")):
+    # Negations comes first.
+    if upper.startswith(("DISAGREE", "NOT VALIDATED", "NOT-VALIDATED", "INVALID", "FAIL")):
         return False, first[:300]
     if upper.startswith("VALIDATED"):
         return True, "validated"
     return False, f"unparseable verdict (failed closed): {first[:200]}"
-
 
 # ---------------- Stage B: classify + vision ----------------
 def _parse_label(raw):
@@ -200,17 +153,16 @@ def _parse_label(raw):
     try:
         label = json.loads(raw).get("label", "text")
         return label if label in ("noise", "text", "visual") else "text"
-    except json.JSONDecodeError:
-        # Fall back to a keyword read rather than defaulting everything to
-        # "text", which would silently keep reference pages in the corpus.
+    except (json.JSONDecodeError, AttributeError):
+        # Keyword read, not a blind "text" default: that would keep reference pages in the corpus.
         low = raw.lower()
         for candidate in ("noise", "visual", "text"):
             if f'"{candidate}"' in low or low.strip() == candidate:
                 return candidate
         return "text"
 
-
 def classify_page(client, cache, system, text, has_visual):
+    """Label the page noise / text / visual. Text only, no image is sent."""
     user = (f"HAS_VISUAL: {has_visual}\n\n"
             f"PAGE TEXT (may be truncated):\n{text[:3500]}")
     raw, _ = vision_completion(
@@ -220,13 +172,11 @@ def classify_page(client, cache, system, text, has_visual):
     )
     return _parse_label(raw)
 
-
 def vision_extract(client, cache, system, png_bytes):
     """Convert the page's visual content to structured Markdown.
 
-    Returns (text, truncated). A truncated extraction is a half-read table,
-    not a badly-read one - the caller logs it separately so it is not confused
-    with a genuine extraction error."""
+    Returns (text, truncated). A truncated extraction is a half-read table
+    rather than a wrong one."""
     b64 = base64.b64encode(png_bytes).decode("ascii")
     text, finish_reason = vision_completion(
         client, model=C.VISION_MODEL, system=system,
@@ -236,11 +186,9 @@ def vision_extract(client, cache, system, png_bytes):
     )
     return text, finish_reason == "length"
 
-
 def verify_extraction(client, cache, system, png_bytes, extraction):
-    """INDEPENDENT cross-family check of the extraction against the image.
-
-    Returns (validated, reason, truncated)."""
+    """Check the extraction against the page image using a different model from
+    the one that read it. Returns (validated, reason, truncated)."""
     b64 = base64.b64encode(png_bytes).decode("ascii")
     raw, finish_reason = vision_completion(
         client, model=C.VERIFY_MODEL, system=system,
@@ -251,9 +199,9 @@ def verify_extraction(client, cache, system, png_bytes, extraction):
     validated, reason = parse_verdict(raw)
     return validated, reason, finish_reason == "length"
 
-
 # ---------------- Ledger ----------------
 class EnrichmentLedger:
+    """Which PDFs have already been turned into text, so a rerun skips them."""
     def __init__(self, path):
         self.path = path
         self.rows = []
@@ -266,20 +214,15 @@ class EnrichmentLedger:
                     r.setdefault(k, "")
 
     def check(self, full_text, source_file):
-        """Has this document been processed before?
+        """Has this document been processed before? Returns (verdict, row).
 
-        Returns one of:
-          "duplicate"          same content already enriched - skip
-          "same_name_changed"  same filename, different content - skip and warn,
-                               since this is usually an edited or newer version
-                               that should be given a distinct filename
-          "new"                process it
-
-        Rows from capped test runs (mode ending "_partial") are ignored by both
-        checks. A three-page test run must never prevent the same PDF being
-        processed in full later.
+        duplicate           same content already enriched
+        same_name_changed   same filename, different content: usually a newer
+                            version, which needs its own filename
+        new                 process it
         """
         exact, norm = sha256_text(full_text), sha256_text(normalize(full_text))
+        # Capped test runs must not block a later full run.
         rows = [r for r in self.rows
                 if not str(r.get("mode", "")).endswith("_partial")]
 
@@ -315,15 +258,14 @@ class EnrichmentLedger:
 
 
 class Enricher:
+    """Turns one PDF at a time into clean text, page by page."""
     def __init__(self):
         key = os.getenv(C.ENRICH_API_KEY_ENV)
         if not key or "paste-your" in key:
             raise ValueError(f"{C.ENRICH_API_KEY_ENV} missing/placeholder in .env")
         if C.VISION_MODEL == C.VERIFY_MODEL:
             raise ValueError(
-                "VISION_MODEL and VERIFY_MODEL must differ — the verification "
-                "step is only meaningful if a different model family checks the "
-                "extraction.")
+                "VISION_MODEL and VERIFY_MODEL must differ.")
 
         self.client = OpenAI(api_key=key, base_url=C.ENRICH_BASE_URL)
         self.cache = ResponseCache(os.path.join(C.CACHE_DIR, "responses"))
@@ -347,7 +289,7 @@ class Enricher:
         # dozens of files queued, one bad document should cost that document
         # only.
         try:
-            doc = open_pdf(path)
+            doc = fitz.open(path)
         except Exception as e:
             self.log.record(stem, "enrich_open_failed", None, str(e)[:300],
                             {"infrastructure": True})
@@ -361,29 +303,27 @@ class Enricher:
             doc.close()
 
     def _enrich_open_pdf(self, doc, fn, stem):
+        """Classify every page, extract the visual ones, write the text file.
+
+        Returns the same (status, message_or_path, stats) as enrich_pdf.
+        """
         n = len(doc)
         cap = n if not C.MAX_PAGES else min(n, C.MAX_PAGES)
         partial = cap < n
 
-        # Hash only the pages actually processed. Hashing the whole PDF during
-        # a capped test run would record the full document as done, and the
-        # later full run would be skipped as a duplicate.
-        full_text = "\n".join(doc[i].get_text() for i in range(cap))
+        # Use the same pages for the ledger hash and the page loop.
+        # In a capped run, both cover only the pages being processed.
+        raw_pages = [doc[i].get_text() for i in range(cap)]
+        full_text = "\n".join(raw_pages)
 
-        # A PDF with no text layer - a scan, or one whose internal data is
-        # damaged - yields an empty string here. Every such document produces
-        # the SAME hash, so without this check the second one is reported as a
-        # duplicate of the first and silently skipped.
-        if len(normalize(full_text)) < 500:
-            self.log.record(stem, "enrich_no_text", None,
-                            "almost no extractable text",
-                            {"characters_found": len(normalize(full_text)),
-                             "infrastructure": True})
-            return ("failed",
-                    "almost no readable text in this PDF. It is probably a scan, "
-                    "or its internal data is damaged. Try opening it in Preview "
-                    "and using File > Export as PDF, or download it again from "
-                    "PubMed Central.", None)
+        # Reject PDFs with almost no readable text before checking for duplicates.
+        # PDFs with empty text layers would all have the same hash.
+        chars = len(normalize(full_text))
+        if chars < 500:
+            self.log.record(stem, "enrich_no_text", None, "almost no text",
+                            {"characters_found": chars, "infrastructure": True})
+            return ("failed", "almost no readable text: probably a scan or a "
+                              "damaged file. Re-download or re-export it.", None)
 
         verdict, existing = self.ledger.check(full_text, fn)
         if verdict == "duplicate":
@@ -394,7 +334,6 @@ class Enricher:
             return ("skipped_name_clash",
                     "same filename, different content — rename if it's a new version", None)
 
-        raw_pages = [doc[i].get_text() for i in range(cap)]
         recurring = find_recurring_lines(raw_pages)
 
         blocks = []
@@ -415,10 +354,8 @@ class Enricher:
             label = classify_page(self.client, self.cache, self.classify_system,
                                   text, has_visual)
 
-            # Silent-loss check. PyMuPDF saw graphics here but the classifier
-            # called the page text, so no extraction was attempted and no
-            # verifier ever sees it. Logging does not prevent the loss, but it
-            # makes the rate measurable.
+            # Log pages with graphics classified as text so we can count pages
+            # whose visuals bypass extraction and verification.
             if has_visual and label == "text":
                 stats["visual_not_extracted"] += 1
                 self.log.record(stem, "enrich_visual_not_extracted", None,
@@ -442,9 +379,7 @@ class Enricher:
                     self.client, self.cache, self.vision_system, png)
 
                 if extract_cut:
-                    # Hit the token limit mid-table: a configuration problem,
-                    # not a bad reading. The log marks it infrastructure, though
-                    # it still counts in visual_excluded. Raise MAX_TOKENS_VISION.
+                    # The response hit the token limit before extraction finished.
                     self.log.record(stem, "enrich_extract_truncated", None,
                                     f"extraction hit MAX_TOKENS_VISION "
                                     f"({C.MAX_TOKENS_VISION}); raise the limit",
@@ -457,8 +392,7 @@ class Enricher:
                     self.client, self.cache, self.verify_system, png, extraction)
 
                 if verify_cut:
-                    # The verifier ran out of room before reaching a verdict.
-                    # Also infrastructure, not a judgement about the extraction.
+                    # The response hit the token limit before a usable verdict.
                     self.log.record(stem, "enrich_verify_truncated", None,
                                     f"verdict hit MAX_TOKENS_VERIFY "
                                     f"({C.MAX_TOKENS_VERIFY}); raise the limit",
@@ -468,7 +402,9 @@ class Enricher:
                     continue
 
                 if ok:
-                    blocks.append(f"[Figure/table converted from page {i + 1}]\n{extraction}")
+                    blocks.append(
+                        f"[Figure/table converted from page {i + 1}]\n{extraction}"
+                    )
                     stats["visual_kept"] += 1
                 else:
                     self.log.record(stem, "enrich_verify_fail", None, reason,
