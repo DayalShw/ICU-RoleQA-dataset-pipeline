@@ -586,8 +586,7 @@ def load_questions(pool_path):
 
 if __name__ == "__main__":
     pipe = FilterPipeline()
-    # Counter, not a fixed dict: adding a new outcome to process() must not
-    # crash the run partway through.
+    # Counter, not a fixed dict: adding a new outcome to process() must not crash the run partway through.
     counts = collections.Counter()
     per_doc = collections.defaultdict(collections.Counter)
     failed = []
@@ -607,9 +606,7 @@ if __name__ == "__main__":
     # ---------- 1. THIS RUN ----------
     new_work = (counts["accepted"] + counts["dropped"]
                 + counts["prefiltered"] + counts["partial"])
-    print("\n" + "=" * 58)
     print("THIS RUN")
-    print("=" * 58)
     print(f"  questions newly processed : {new_work}")
     print(f"    accepted                : {counts['accepted']}")
     print(f"    partial (some roles)    : {counts['partial']}")
@@ -637,9 +634,7 @@ if __name__ == "__main__":
     if os.path.exists(drops_path):
         total_drops = sum(1 for l in open(drops_path, encoding="utf-8") if l.strip())
 
-    print("\n" + "=" * 58)
     print("WHOLE DATASET (all guidelines so far)")
-    print("=" * 58)
     print(f"  accepted triples          : {pipe.master.count()}")
     print(f"  listed for expert review  : {pipe.review.count()}")
     print(f"  drop-log entries          : {total_drops}")
