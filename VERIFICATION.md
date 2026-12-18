@@ -49,7 +49,7 @@ The token limit for judge response was increased from 1,500 to 4000 tokens. Most
 
  The number of questions generated per guideline was based on the word count of the enriched text rather than the original page count. This is because some pages were removed during document preprocessing.
 
- The answer similarity threshold was increased from 0.82 to 0.90 after manually reviewing QA triples with different similarity scores. We observed that answers below 0.90 still showed clear differences between the three roles.
+ The answer similarity threshold was increased from 0.82 to 0.90 after manually reviewing QA pairs with different similarity scores. We observed that answers below 0.90 still showed clear differences between the three roles.
 
  Each comprehensiveness criterion was evaluated in a separate judge call. During initial testing, evaluating all three criteria in a single call led to incorrect rejections, particularly for longer answers.
 
