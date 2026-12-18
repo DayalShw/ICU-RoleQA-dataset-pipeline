@@ -65,8 +65,7 @@ A high band means the three answers were close to each other, not that the answe
 DEEPSEEK_API_KEY=...
 DEEPINFRA_API_KEY=...
 ```
-**The extracted guideline texts and the dataset.** Both are published with the dataset on PhysioNet rather than duplicated here.
-
+**The extracted guideline texts and the dataset.** Neither is included in this repository.
 
 
 ## Setup
