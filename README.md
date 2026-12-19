@@ -98,11 +98,11 @@ python build_squad.py                      # master      -> the SQuAD release fi
 Before generating answers, each question is checked to see whether it allows three role-specific answers. Questions that would have essentially the same answer for all three roles are removed.
 Each answer then passes through these checks, in this order:
 
-- **faithfulness** — Each answer is divided into individual claims, which are checked against the source guideline.
-- **comprehensiveness** — The answer is checked for the information it is expected to cover for its intended role.
-- **role boundary** — The answer is checked to ensure that it does not exceed the professional responsibilities of its intended role.
-- **conciseness and fluency** — The answer is checked for fluency, and its word count is recorded against the defined word limit. Exceeding the word limit alone does not lead to rejection.
-- **role differentiation** — The three answers are compared using semantic similarity to identify answers that are too similar to each other.
+- **faithfulness**: Each answer is divided into individual claims, which are checked against the source guideline.
+- **comprehensiveness**: The answer is checked for the information it is expected to cover for its intended role.
+- **role boundary**: The answer is checked to ensure that it does not exceed the professional responsibilities of its intended role.
+- **conciseness and fluency**: The answer is checked for fluency, and its word count is recorded against the defined word limit. Exceeding the word limit alone does not lead to rejection.
+- **role differentiation**: The three answers are compared using semantic similarity to identify answers that are too similar to each other.
 
 ![The five filter stages](figures/figure2_filtering.png)
 
@@ -120,17 +120,18 @@ The results of the quality checks are stored in the metadata of each record. Dro
 
 ## Crash safety and the cache
 
-Running the entire pipeline requires a considerable amount of time and involves several API calls. The pipeline was therefore designed so that it can be stopped and restarted without repeating completed work.
+Running the entire pipeline takes time and requires many API calls. We wanted to be able to stop a run and continue it later without having to repeat the work that was already done.
 
-**Ledgers.** Each stage maintains a ledger of completed items. When a script is restarted, the completed items are skipped.
+**Ledgers.** Each stage keeps track of the items it has already processed. These items are skipped when the script is run again. `EnrichmentLedger` in [`2_multimodal_parser.py`](phase1/2_multimodal_parser.py) and `GuidelineLedger` in [`3_generate_questions.py`](phase1/3_generate_questions.py), with their paths in [`config.py`](config.py).
 
-**Atomic writes.** When an existing file needs to be replaced, the new content is first written to a temporary file. The original file is replaced only after the writing process is complete. This reduces the risk of incomplete files if the pipeline is interrupted.
+**Atomic writes.** Instead of overwriting a file directly, the script first writes to a temporary file. Once the writing is complete, it replaces the original file. `atomic_write_text` in [`pipeline_utils.py`](pipeline_utils.py).
 
-**Append and flush.** New records are appended to the output files and flushed immediately. This helps preserve completed records if a run is interrupted.
+**Append and flush.** Each new record is appended to the output file and flushed immediately rather than waiting until the end of the run. If the run stops, the records already written are still in the file. `JsonlSink` in [`pipeline_utils.py`](pipeline_utils.py).
 
-**Response cache.** API responses are cached using a hash of the complete request. If the same request is made again, the cached response is used instead of making another API call.
+**Response cache.** Each API response is saved using a hash of the request. If the same request is made again, the saved response is used instead of making another API call. `ResponseCache` in [`pipeline_utils.py`](pipeline_utils.py).
 
-The cache also takes the model, temperature, seed and token limit into account. Changing any of these settings creates a different request, meaning that the previously cached response will not be used. Users should keep this in mind when changing settings, as even a small change may result in additional API calls and costs.
+The model, temperature, seed and token limit are also part of the hash. If any of these settings are changed, the cached responses for those requests will no longer be used. Changing the temperature re-runs every call.
+
 
 
 ## Reproducibility notes
@@ -140,7 +141,7 @@ A temperature of 0 and a fixed seed were used for both generation and judging. T
 Each record also contains metadata about the model, prompt checksums and settings used during its generation. This makes it possible to trace the conditions under which individual records were created.
 
 
-## How to cite
+## Citation
 
 (To be added once the paper has a DOI.)
 
