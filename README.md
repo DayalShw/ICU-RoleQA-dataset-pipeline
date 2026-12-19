@@ -53,7 +53,7 @@ The sampling groups recorded in `data/review_sample.jsonl` refer to these bands,
 | mid | 0.78 – 0.85 | typical |
 | low | below 0.78 | most clearly differentiated |
 
-A high band means the three answers were close to each other, not that the answers are worse.
+A high band means the three answers were close to each other.
 
 
 ## What is not here
