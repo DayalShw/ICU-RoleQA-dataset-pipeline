@@ -1,6 +1,7 @@
 # ICU-RoleQA: dataset construction pipeline
 
-This repository contains the code used to build ICU-RoleQA, a question-answering dataset based on published open-access intensive care guidelines. All three answers are based on the same question and source guideline, but are adapted to the responsibilities of each role.
+This repository contains the code used to build ICU-RoleQA, a question-answering dataset based on published open-access intensive care guidelines. Each question has three answers,
+written for a physician, an ICU nurse and a medical student. All three answers are based on the same question and source guideline, and are adapted to the responsibilities of each role.
 
 The dataset is not included here. This repository holds only the code.
 
