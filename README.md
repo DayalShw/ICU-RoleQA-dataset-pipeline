@@ -2,7 +2,7 @@
 
 This repository contains the code used to build ICU-RoleQA, a question-answering dataset based on published open-access intensive care guidelines. All three answers are based on the same question and source guideline, but are adapted to the responsibilities of each role.
 
-The dataset itself is sent for publication on PhysioNet; this repository holds only the code.
+The dataset is not included here. This repository holds only the code.
 
 The code and data files use "triple" for what the paper calls QA pairs.
 
