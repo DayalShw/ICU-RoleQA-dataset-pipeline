@@ -4,7 +4,7 @@ This repository contains the code used to build ICU-RoleQA, a question-answering
 
 The dataset itself is sent for publication on PhysioNet; this repository holds only the code.
 
-The code and data files use "triple" for what the paper calls a question with three role-specific answers (QA pairs).
+The code and data files use "triple" for what the paper calls QA pairs.
 
 
 ## What's here
