@@ -144,7 +144,12 @@ Each record also contains metadata about the model, prompt checksums and setting
 
 ## Citation
 
-(To be added once the paper has a DOI.)
+If you use ICU-RoleQA or its dataset construction pipeline in your research, please cite:
+
+Dayal, S., & Aghaebrahimian, A. (2026).
+Role-aware clinical question answering using Large Language Models in Intensive Care: Dataset Development and Experimental Evaluation.
+arXiv:2612.41123.
+https://arxiv.org/abs/2612.41123
 
 
 ## Licence
